@@ -11,7 +11,15 @@ from PyQt5.QtCore import Qt, pyqtSignal
 from PIL import Image, ImageChops, ImageFilter, ImageStat
 
 from ngcategories import DEFAULT_MIN_SCORE, CategoryIndex
-from ngconfig import DEFAULT_CONFIG_FILE, DEFAULT_DATA_ROOT, load_data_root, resolve_image_path
+from ngconfig import (
+    DEFAULT_CONFIG_FILE,
+    DEFAULT_DATA_ROOT,
+    DEFAULT_USER_CONFIG_FILE,
+    load_data_root,
+    load_user_config,
+    resolve_image_path,
+    save_user_config,
+)
 from ngcoverflow import CoverFlow, load_cover_issues
 from ngocr import DEFAULT_OCR_DB, matching_lines, parse_query, search as search_ocr
 from ngstyle import apply_dark_theme
@@ -145,10 +153,13 @@ class Viewer(QMainWindow):
         zoom_scale: float = DEFAULT_ZOOM_SCALE,
         data_root: Path = DEFAULT_DATA_ROOT,
         ocr_file: Path | None = None,
+        user_config_file: Path | None = None,
     ) -> None:
         super().__init__()
         self.catalog_file = catalog_file
         self.data_root = data_root
+        self.user_config_file = user_config_file
+        self.user_config = load_user_config(user_config_file) if user_config_file is not None else {}
         self.connection = sqlite3.connect(str(catalog_file))
         self.ocr_connection = (
             sqlite3.connect(f"file:{ocr_file}?mode=ro", uri=True) if ocr_file and ocr_file.is_file() else None
@@ -163,9 +174,9 @@ class Viewer(QMainWindow):
         self.spread_of_image: dict[str, int] = {}
         self.page_index = 0
         self.zoom_scale = zoom_scale
-        self.zoom_enabled = False
-        self.text_enhancement_enabled = False
-        self.landscape = False
+        self.zoom_enabled = bool(self.user_config.get("zoom_enabled", False))
+        self.text_enhancement_enabled = bool(self.user_config.get("text_enhancement_enabled", False))
+        self.landscape = bool(self.user_config.get("landscape", False))
 
         self.setWindowTitle("National Geographic Catalogue Viewer")
         self.resize(1360, 900)
@@ -305,7 +316,35 @@ class Viewer(QMainWindow):
         self.status = QStatusBar()
         self.setStatusBar(self.status)
 
+        self.issues_button.setChecked(bool(self.user_config.get("browse_issues", True)))
+        self.zoom_button.setChecked(self.zoom_enabled)
+        self.zoom_button.setText(f"Zoom: {int(self.zoom_scale * 100)}%" if self.zoom_enabled else "Zoom: Fit")
+        self.landscape_button.setChecked(self.landscape)
+        self.landscape_button.setText("Pages: Landscape" if self.landscape else "Pages: Portrait")
+        self.text_button.setChecked(self.text_enhancement_enabled)
+        self.text_button.setText("Text: Enhanced" if self.text_enhancement_enabled else "Text: Original")
+
         self.populate_decades()
+        self.restore_user_page()
+
+    def restore_user_page(self) -> None:
+        issue_date = self.user_config.get("issue_date")
+        if not isinstance(issue_date, str):
+            return
+        issue = self.connection.execute(
+            "SELECT id FROM issues WHERE display_date=?", (issue_date,)
+        ).fetchone()
+        if issue is None:
+            return
+
+        self.select_issue(issue[0])
+        image_id = self.user_config.get("page_image_id")
+        if not isinstance(image_id, str):
+            image_id = None
+        self.load_issue(image_id)
+        supplement = next((page for page in self.supplements if page[0] == image_id), None)
+        if supplement is not None:
+            self.display_supplement(supplement)
 
     def populate_decades(self) -> None:
         issues = self.connection.execute(
@@ -905,6 +944,28 @@ class Viewer(QMainWindow):
             self.view.fitInView(self.scene.itemsBoundingRect(), Qt.KeepAspectRatio)
 
     def closeEvent(self, event) -> None:
+        issue_id = self.issue_selector.currentData()
+        user_config = {
+            "browse_issues": self.issues_button.isChecked(),
+            "zoom_enabled": self.zoom_enabled,
+            "landscape": self.landscape,
+            "text_enhancement_enabled": self.text_enhancement_enabled,
+        }
+        if issue_id is not None:
+            issue = self.connection.execute(
+                "SELECT display_date FROM issues WHERE id=?", (issue_id,)
+            ).fetchone()
+            if issue is not None:
+                user_config["issue_date"] = issue[0]
+                if self.current_supplement is not None:
+                    user_config["page_image_id"] = self.current_supplement[0]
+                elif self.spreads:
+                    spread = self.spreads[self.page_index]
+                    page = spread["left"] or spread["right"]
+                    if page is not None:
+                        user_config["page_image_id"] = page[0]
+        if self.user_config_file is not None:
+            save_user_config(user_config, self.user_config_file)
         self.connection.close()
         if self.ocr_connection is not None:
             self.ocr_connection.close()
@@ -933,7 +994,7 @@ def main() -> int:
 
     app = QApplication(sys.argv)
     apply_dark_theme(app)
-    window = Viewer(args.catalog, zoom_scale, data_root, args.ocr_db)
+    window = Viewer(args.catalog, zoom_scale, data_root, args.ocr_db, DEFAULT_USER_CONFIG_FILE)
     window.show()
     return app.exec_()
 

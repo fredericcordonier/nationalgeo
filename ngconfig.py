@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 DEFAULT_CONFIG_FILE = Path(__file__).with_name("nationalgeo.json")
 DEFAULT_DATA_ROOT = Path.home() / "Images" / "NationalGeographic"
+DEFAULT_USER_CONFIG_FILE = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "nationalgeo" / "user.json"
 
 
 def load_config(config_file: Path = DEFAULT_CONFIG_FILE) -> dict[str, Any]:
@@ -13,6 +15,19 @@ def load_config(config_file: Path = DEFAULT_CONFIG_FILE) -> dict[str, Any]:
         return {}
     with config_file.open("r", encoding="utf-8") as file:
         return json.load(file)
+
+
+def load_user_config(config_file: Path = DEFAULT_USER_CONFIG_FILE) -> dict[str, Any]:
+    if not config_file.is_file():
+        return {}
+    with config_file.open("r", encoding="utf-8") as file:
+        config = json.load(file)
+    return config if isinstance(config, dict) else {}
+
+
+def save_user_config(config: dict[str, Any], config_file: Path = DEFAULT_USER_CONFIG_FILE) -> None:
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    config_file.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
 
 
 def load_data_root(config_file: Path = DEFAULT_CONFIG_FILE) -> Path:

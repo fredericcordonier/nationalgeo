@@ -91,6 +91,9 @@ Edit `nationalgeo.json` and set `data_root` to the directory that contains the
 `zoom_scale` can be `1.0` or `1.2`. It is used by the viewer unless overridden on the
 command line.
 
+The viewer stores the last issue, page, and display toggles in a separate per-user
+file at `$XDG_CONFIG_HOME/nationalgeo/user.json` (normally `~/.config/nationalgeo/user.json`).
+
 The default data root is `~/Images/NationalGeographic`. Individual commands can
 override it with `--data-root` or `--source-root`, as described below.
 

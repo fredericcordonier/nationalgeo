@@ -50,6 +50,29 @@ class NationalGeoViewerTests(unittest.TestCase):
         self.assertEqual(window.issue_selector.currentData(), 1)
         window.close()
 
+    def test_user_preferences_restore_page_and_toggles(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            user_config = Path(temp_dir) / "user.json"
+            window = Viewer(self.catalog, 1.2, self.data_root, user_config_file=user_config)
+            window.issues_button.click()
+            window.zoom_button.click()
+            window.landscape_button.click()
+            window.text_button.click()
+            window.next_pages()
+            expected_page = next(
+                page[0] for page in window.spreads[window.page_index].values() if page is not None
+            )
+            window.close()
+
+            restored = Viewer(self.catalog, 1.2, self.data_root, user_config_file=user_config)
+            self.assertEqual(restored.issue_selector.currentText(), "Oct. 1888")
+            self.assertEqual(restored.spreads[restored.page_index]["left"][0], expected_page)
+            self.assertFalse(restored.issues_button.isChecked())
+            self.assertTrue(restored.zoom_enabled)
+            self.assertTrue(restored.landscape)
+            self.assertTrue(restored.text_enhancement_enabled)
+            restored.close()
+
     def test_decade_selector_deduplicates_full_catalogue_years(self) -> None:
         window = Viewer(Path(__file__).with_name("nationalgeo_all.sqlite"), 1.2, self.data_root)
         window.show()
