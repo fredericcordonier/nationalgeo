@@ -1,0 +1,16 @@
+# Local Python environment and caches
+.venv/
+__pycache__/
+*.py[cod]
+
+# National Geographic data and generated databases
+*.sqlite
+*.sqlite3
+*.db
+*.json
+db_backup/
+ocr_report/
+
+# Source inventories and generated reports
+*.txt
+national_geographic_cdrom_investigation.md
