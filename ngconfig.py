@@ -1,0 +1,33 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any
+
+DEFAULT_CONFIG_FILE = Path(__file__).with_name("nationalgeo.json")
+DEFAULT_DATA_ROOT = Path.home() / "Images" / "NationalGeographic"
+
+
+def load_config(config_file: Path = DEFAULT_CONFIG_FILE) -> dict[str, Any]:
+    if not config_file.is_file():
+        return {}
+    with config_file.open("r", encoding="utf-8") as file:
+        return json.load(file)
+
+
+def load_data_root(config_file: Path = DEFAULT_CONFIG_FILE) -> Path:
+    """Base folder containing the CNG_* collections (``data_root`` in the config)."""
+    data_root = load_config(config_file).get("data_root")
+    if not data_root:
+        return DEFAULT_DATA_ROOT
+    return Path(data_root).expanduser()
+
+
+def resolve_image_path(data_root: Path, stored_path: str) -> Path:
+    """Resolve an ``image_path`` stored in the catalogue relative to ``data_root``.
+
+    Absolute paths (legacy catalogues) are returned unchanged.
+    """
+    if PurePosixPath(stored_path).is_absolute() or PureWindowsPath(stored_path).is_absolute():
+        return Path(stored_path)
+    return data_root / PurePosixPath(stored_path)

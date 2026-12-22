@@ -1,0 +1,366 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from PIL import Image, ImageDraw
+from PyQt5.QtCore import QPointF, Qt
+from PyQt5.QtTest import QTest
+from PyQt5.QtWidgets import QApplication, QGraphicsPixmapItem
+
+from ngcatalog import build_catalog
+from ngconfig import load_data_root
+from ngocr import open_ocr_db, parse_query, store_page
+from ngviewer import Viewer, enhance_text_image, load_zoom_scale
+
+
+class NationalGeoViewerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = QApplication.instance() or QApplication([])
+        cls.catalog_directory = tempfile.TemporaryDirectory()
+        cls.catalog = Path(cls.catalog_directory.name) / "catalog.sqlite"
+        cls.data_root = load_data_root()
+        collection = cls.data_root / "CNG_88_00"
+        build_catalog(collection, cls.catalog)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.catalog_directory.cleanup()
+
+    def test_load_zoom_scale_defaults_and_configures(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            missing = Path(temp_dir) / "missing.json"
+            self.assertEqual(load_zoom_scale(missing), 1.2)
+
+            config = Path(temp_dir) / "nationalgeo.json"
+            config.write_text('{"zoom_scale": 1.0}', encoding="utf-8")
+            self.assertEqual(load_zoom_scale(config), 1.0)
+
+    def test_issue_hierarchy_defaults_to_october_1888(self) -> None:
+        window = Viewer(self.catalog, 1.2, self.data_root)
+        window.show()
+
+        self.assertEqual(
+            [window.decade_selector.itemText(index) for index in range(window.decade_selector.count())],
+            ["1880s", "1890s", "1900s"],
+        )
+        self.assertEqual(window.decade_selector.currentText(), "1880s")
+        self.assertEqual(window.year_selector.currentText(), "1888")
+        self.assertEqual(window.issue_selector.currentText(), "Oct. 1888")
+        self.assertEqual(window.issue_selector.currentData(), 1)
+        window.close()
+
+    def test_decade_selector_deduplicates_full_catalogue_years(self) -> None:
+        window = Viewer(Path(__file__).with_name("nationalgeo_all.sqlite"), 1.2, self.data_root)
+        window.show()
+        decades = [
+            window.decade_selector.itemText(index)
+            for index in range(window.decade_selector.count())
+        ]
+        self.assertEqual(decades, [f"{decade}s" for decade in range(1880, 2000, 10)])
+        window.close()
+
+    def test_cover_and_left_right_spreads(self) -> None:
+        window = Viewer(self.catalog, 1.2, self.data_root)
+        window.show()
+
+        first = window.spreads[0]
+        self.assertIsNone(first["left"])
+        self.assertEqual(first["right"][0], "188AC01A")
+
+        toc = window.spreads[1]
+        self.assertEqual(toc["left"][0], "188AA02A")
+        self.assertEqual(toc["left"][3], "left")
+        self.assertEqual(toc["right"][0], "188AA03A")
+        self.assertEqual(toc["right"][3], "right")
+
+        intro_spread = next(
+            spread for spread in window.spreads
+            if any(page and page[0] == "188J0003" for page in (spread["left"], spread["right"]))
+        )
+        self.assertEqual(intro_spread["left"][0], "188AA06A")
+        self.assertEqual(intro_spread["left"][3], "left")
+        self.assertEqual(intro_spread["right"][0], "188J0003")
+        self.assertEqual(intro_spread["right"][3], "right")
+
+        following_spread = next(
+            spread for spread in window.spreads
+            if any(page and page[0] == "188J0004" for page in (spread["left"], spread["right"]))
+        )
+        self.assertEqual(following_spread["left"][0], "188J0004")
+        self.assertEqual(following_spread["left"][3], "left")
+        self.assertEqual(following_spread["right"][0], "188J0005")
+        self.assertEqual(following_spread["right"][3], "right")
+        window.close()
+
+    def test_text_enhancement_toggle_and_output(self) -> None:
+        window = Viewer(self.catalog, 1.2, self.data_root)
+        window.show()
+
+        image_path = "CNG_88_00/images/188j/188j0003.jpg"
+        original = window.load_pixmap(image_path)
+
+        window.text_button.click()
+        enhanced = window.load_pixmap(image_path)
+
+        self.assertTrue(window.text_enhancement_enabled)
+        self.assertEqual(window.text_button.text(), "Text: Enhanced")
+        self.assertEqual(original.size(), enhanced.size())
+
+        original_image = original.toImage()
+        enhanced_image = enhanced.toImage()
+        differences = sum(
+            original_image.pixel(x, y) != enhanced_image.pixel(x, y)
+            for x in range(100, original.width(), 100)
+            for y in range(100, original.height(), 100)
+        )
+        self.assertGreater(differences, 0)
+
+        window.text_button.click()
+        restored = window.load_pixmap(image_path)
+        self.assertFalse(window.text_enhancement_enabled)
+        self.assertEqual(window.text_button.text(), "Text: Original")
+        self.assertEqual(original.toImage().pixel(100, 100), restored.toImage().pixel(100, 100))
+        window.close()
+
+    def test_enhance_text_image_darkens_ink_and_keeps_photos(self) -> None:
+        page = Image.new("RGB", (400, 400), (250, 248, 240))
+        draw = ImageDraw.Draw(page)
+        for y in range(20, 180, 8):
+            draw.line((20, y, 180, y), fill=(130, 130, 125), width=2)
+        draw.rectangle((220, 0, 399, 399), fill=(60, 110, 170))
+        draw.rectangle((260, 200, 360, 300), fill=(140, 90, 40))
+
+        enhanced = enhance_text_image(page)
+
+        ink = enhanced.getpixel((100, 21))
+        self.assertLess(max(ink), 80)
+        self.assertEqual(enhanced.getpixel((100, 190)), (255, 255, 255))
+        self.assertEqual(enhanced.getpixel((300, 100)), page.getpixel((300, 100)))
+        self.assertEqual(enhanced.getpixel((310, 250)), page.getpixel((310, 250)))
+
+    def test_article_selector_jumps_and_follows_navigation(self) -> None:
+        window = Viewer(self.catalog, 1.2, self.data_root)
+        window.show()
+
+        titles = [window.article_selector.itemText(i) for i in range(window.article_selector.count())]
+        index = titles.index("The Survey Of The Coast (p. 59)")
+        window.article_selector.activated.emit(index)
+
+        spread = window.spreads[window.page_index]
+        self.assertIn("188J0059", [page[0] for page in (spread["left"], spread["right"]) if page])
+        self.assertIn("| pp. 58 - 59 | The Survey Of The Coast", window.status.currentMessage())
+        self.assertNotIn("188J0059", window.status.currentMessage())
+
+        window.next_pages()
+        self.assertEqual(window.article_selector.currentIndex(), index)
+        window.page_index = 0
+        window.display_pair()
+        self.assertEqual(window.article_selector.currentIndex(), 0)
+        window.close()
+
+    def test_category_search_lists_articles_and_opens_one(self) -> None:
+        window = Viewer(Path(__file__).with_name("nationalgeo_all.sqlite"), 1.2, self.data_root)
+        window.show()
+
+        window.category_search.setText("Penguins")
+        labels = [window.category_list.item(i).text() for i in range(window.category_list.count())]
+        window.category_list.setCurrentRow(next(i for i, text in enumerate(labels) if text.startswith("Penguins (")))
+        self.assertGreater(window.category_articles.count(), 1)
+
+        last = window.category_articles.item(window.category_articles.count() - 1)
+        window.category_articles.itemActivated.emit(last)
+        issue_id, image_id = last.data(Qt.UserRole)
+        self.assertEqual(window.issue_selector.currentData(), issue_id)
+        spread = window.spreads[window.page_index]
+        self.assertIn(image_id, [page[0] for page in (spread["left"], spread["right"]) if page])
+
+        # Apr. 1903 has supplements, which must not change the target spread.
+        (april_1903,) = window.connection.execute(
+            "SELECT id FROM issues WHERE display_date = 'Apr. 1903'"
+        ).fetchone()
+        window.open_article(april_1903, "203D0158")
+        self.assertTrue(window.supplements)
+        spread = window.spreads[window.page_index]
+        self.assertIn("203D0158", [page[0] for page in (spread["left"], spread["right"]) if page])
+        window.close()
+
+    def test_category_browse_menu_cascades_and_lists_articles(self) -> None:
+        window = Viewer(Path(__file__).with_name("nationalgeo_all.sqlite"), 1.2, self.data_root)
+        menu = window.category_browse_menu
+        window.fill_category_menu(menu, None)
+        top = {action.text().rsplit(" (", 1)[0]: action for action in menu.actions()}
+        self.assertIn("Animals", top)
+        self.assertNotIn("###TOPTIER###", top)
+
+        animals = top["Animals"].menu()
+        animals_id = next(cid for cid, path in window.category_index.paths.items() if path == "Animals")
+        window.fill_category_menu(animals, animals_id)
+        first = animals.actions()[0]
+        self.assertTrue(first.text().startswith("All of Animals ("))
+        # Every listed sub-category leads to at least one article.
+        self.assertTrue(all(not action.text().endswith("(0)") for action in animals.actions()))
+
+        first.trigger()
+        self.assertGreater(window.category_articles.count(), 1)
+        self.assertTrue(window.category_articles_label.text().startswith("Animals: "))
+        window.close()
+
+    def test_category_panel_disabled_without_category_tables(self) -> None:
+        window = Viewer(self.catalog, 1.2, self.data_root)
+        self.assertIsNone(window.category_index)
+        self.assertFalse(window.category_search.isEnabled())
+        self.assertFalse(window.category_browse.isEnabled())
+        window.close()
+
+    def test_cover_flow_opens_issue_and_follows_selection(self) -> None:
+        window = Viewer(Path(__file__).with_name("nationalgeo_all.sqlite"), 1.2, self.data_root)
+        flow = window.cover_flow
+        self.assertEqual(flow.current_issue_id, window.issue_selector.currentData())
+
+        index = next(i for i, issue in enumerate(flow.issues) if issue.display_date == "Apr. 1903")
+        flow.activate(index)
+        issue = flow.issues[index]
+        self.assertEqual(window.issue_selector.currentText(), "Apr. 1903")
+        self.assertEqual(window.year_selector.currentText(), "1903")
+        self.assertEqual(flow.current_issue_id, issue.issue_id)
+        # The carousel thumbnail is the cover the viewer opens on.
+        self.assertEqual(window.spreads[0]["right"][6], issue.cover_path)
+
+        window.year_selector.setCurrentText("1905")
+        self.assertEqual(flow.centered_issue().issue_id, window.issue_selector.currentData())
+        window.close()
+
+    def test_zoom_toggle_changes_state_and_button_label(self) -> None:
+        window = Viewer(self.catalog, 1.2, self.data_root)
+        window.show()
+
+        self.assertFalse(window.zoom_enabled)
+        window.zoom_button.click()
+
+        self.assertTrue(window.zoom_enabled)
+        self.assertEqual(window.zoom_button.text(), "Zoom: 120%")
+        self.assertAlmostEqual(window.view.transform().m11(), 1.2)
+
+        window.zoom_button.click()
+        self.assertFalse(window.zoom_enabled)
+        self.assertEqual(window.zoom_button.text(), "Zoom: Fit")
+        window.close()
+
+    def test_landscape_toggle_turns_pages_right_and_stacks_them(self) -> None:
+        window = Viewer(self.catalog, 1.2, self.data_root)
+        window.page_index = 1
+        window.display_pair()
+        left_page, right_page = window.spreads[1]["left"], window.spreads[1]["right"]
+        upright = window.load_pixmap(left_page[6]).toImage()
+
+        window.landscape_button.click()
+        self.assertEqual(window.landscape_button.text(), "Pages: Landscape")
+        turned = window.load_pixmap(left_page[6]).toImage()
+        self.assertEqual((turned.width(), turned.height()), (upright.height(), upright.width()))
+        # Clockwise: the upright top-left corner ends up top-right.
+        self.assertEqual(turned.pixel(turned.width() - 1, 0), upright.pixel(0, 0))
+
+        # Left page on top, right page directly below it.
+        items = sorted(window.scene.items(), key=lambda item: item.pos().y())
+        self.assertEqual([item.pos().x() for item in items], [0, 0])
+        self.assertEqual(items[1].pos().y(), items[0].pixmap().height())
+        self.assertEqual(items[0].pixmap().toImage(), window.load_pixmap(left_page[6]).toImage())
+        self.assertEqual(items[1].pixmap().toImage(), window.load_pixmap(right_page[6]).toImage())
+
+        window.landscape_button.click()
+        self.assertFalse(window.landscape)
+        self.assertEqual(window.landscape_button.text(), "Pages: Portrait")
+        items = sorted(window.scene.items(), key=lambda item: item.pos().x())
+        self.assertEqual(items[1].pos(), items[0].pos() + QPointF(items[0].pixmap().width(), 0))
+        window.close()
+
+    def test_landscape_toggle_keeps_supplement_visible(self) -> None:
+        catalog = Path(__file__).with_name("nationalgeo_all.sqlite")
+        window = Viewer(catalog, 1.2, self.data_root)
+        window.show()
+        issue_id = window.connection.execute(
+            "SELECT id FROM issues WHERE display_date = 'Apr. 1903'"
+        ).fetchone()[0]
+        window.open_article(issue_id, "203D0158")
+        supplement_item = window.supplement_list.item(0)
+        supplement = next(row for row in window.supplements if row[0] == supplement_item.data(Qt.UserRole))
+        window.open_supplement(supplement_item)
+
+        portrait = window.load_pixmap(supplement[6])
+        self.assertEqual(window.scene.items()[0].pixmap().toImage(), portrait.toImage())
+        self.assertIn("Supplement", window.status.currentMessage())
+
+        window.landscape_button.click()
+
+        landscape = window.load_pixmap(supplement[6])
+        self.assertEqual(window.scene.items()[0].pixmap().toImage(), landscape.toImage())
+        self.assertEqual((landscape.width(), landscape.height()), (portrait.height(), portrait.width()))
+        self.assertIn("Supplement", window.status.currentMessage())
+        window.close()
+
+    def test_arrow_keys_in_page_view_turn_pages(self) -> None:
+        window = Viewer(self.catalog, 1.2, self.data_root)
+        QTest.keyClick(window.view, Qt.Key_Right)
+        QTest.keyClick(window.view, Qt.Key_Right)
+        self.assertEqual(window.page_index, 2)
+        QTest.keyClick(window.view, Qt.Key_Left)
+        self.assertEqual(window.page_index, 1)
+        window.close()
+
+    def test_parse_query_phrases_and_prefixes(self) -> None:
+        expression, terms = parse_query('Volcan* "North  Pole" coast,')
+        self.assertEqual(expression, '"volcan"* "north pole" "coast"')
+        self.assertEqual(terms, [("volcan", True), ("north", False), ("pole", False), ("coast", False)])
+
+    def test_text_search_opens_page_and_highlights_matching_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ocr_file = Path(temp_dir) / "ocr.sqlite"
+            ocr = open_ocr_db(ocr_file)
+            store_page(ocr, "188J0059", 1, 600, 900, [
+                ("THE SURVEY OF THE COAST", 0.99, 0.1, 0.1, 0.9, 0.15),
+                ("of the Atlantic coastline and", 0.98, 0.1, 0.5, 0.5, 0.52),
+                ("unrelated words here", 0.97, 0.1, 0.6, 0.5, 0.62),
+            ])
+            ocr.commit()
+            ocr.close()
+
+            window = Viewer(self.catalog, 1.2, self.data_root, ocr_file)
+            window.text_search.setText("coast*")
+            window.run_text_search()
+            self.assertEqual(window.search_results.count(), 1)
+            item = window.search_results.item(0)
+            self.assertIn("Oct. 1888 - p. 59 - The Survey Of The Coast", item.text())
+            self.assertIn("[COAST]", item.text())
+
+            window.open_search_result(item)
+            page = next(item for item in window.scene.items()
+                        if isinstance(item, QGraphicsPixmapItem) and item.childItems())
+            boxes = [child.rect() for child in page.childItems()]
+            width, height = page.pixmap().width(), page.pixmap().height()
+            self.assertEqual(len(boxes), 2)
+            self.assertAlmostEqual(boxes[0].x(), 0.1 * width)
+            self.assertAlmostEqual(boxes[0].y(), 0.1 * height)
+
+            window.landscape_button.click()
+            page = next(item for item in window.scene.items()
+                        if isinstance(item, QGraphicsPixmapItem) and item.childItems())
+            box = page.childItems()[0].rect()
+            # Turned right: the top line of the page becomes a column near the right edge.
+            self.assertAlmostEqual(box.x(), (1 - 0.15) * height)
+            self.assertAlmostEqual(box.y(), 0.1 * width)
+            self.assertAlmostEqual(box.height(), 0.8 * width)
+
+            window.text_search.clear()
+            self.assertFalse(any(item.childItems() for item in window.scene.items()
+                                 if isinstance(item, QGraphicsPixmapItem)))
+            window.close()
+
+    def test_text_search_disabled_without_ocr_database(self) -> None:
+        window = Viewer(self.catalog, 1.2, self.data_root, Path("missing_ocr.sqlite"))
+        self.assertFalse(window.text_search.isEnabled())
+        window.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
