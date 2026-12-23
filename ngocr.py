@@ -197,7 +197,7 @@ def build(catalog_file: Path, ocr_file: Path, data_root: Path, from_year: int | 
                     ocr.commit()
                     rate = done / (time.time() - start)
                     remaining = (total - done) / rate if rate else 0
-                    print(f"  {done}/{total} pages, {rate:.2f} pages/s, "
+                    print(f"  [{datetime.now():%Y-%m-%d %H:%M:%S}] {done}/{total} pages, {rate:.2f} pages/s, "
                           f"about {remaining / 3600:.1f} h left", flush=True)
         except KeyboardInterrupt:
             ocr.commit()

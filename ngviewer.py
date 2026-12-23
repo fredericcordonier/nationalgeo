@@ -7,11 +7,13 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import Qt, QUrl, pyqtSignal
 from PIL import Image, ImageChops, ImageFilter, ImageStat
 
+from ngbookmarks import Bookmark, BookmarkStore, default_bookmark_name, description_html, find_urls
 from ngcategories import DEFAULT_MIN_SCORE, CategoryIndex
 from ngconfig import (
+    DEFAULT_BOOKMARKS_FILE,
     DEFAULT_CONFIG_FILE,
     DEFAULT_DATA_ROOT,
     DEFAULT_USER_CONFIG_FILE,
@@ -23,11 +25,14 @@ from ngconfig import (
 from ngcoverflow import CoverFlow, load_cover_issues
 from ngocr import DEFAULT_OCR_DB, matching_lines, parse_query, search as search_ocr
 from ngstyle import apply_dark_theme
-from PyQt5.QtGui import QBrush, QColor, QImage, QPainter, QPen, QPixmap, QTransform
+from PyQt5.QtGui import QBrush, QColor, QDesktopServices, QImage, QPainter, QPen, QPixmap, QTransform
 from PyQt5.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
     QFrame,
     QGraphicsPixmapItem,
     QGraphicsRectItem,
@@ -40,10 +45,16 @@ from PyQt5.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMenu,
+    QMessageBox,
+    QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QStatusBar,
+    QTextBrowser,
+    QToolButton,
     QVBoxLayout,
+    QWIDGETSIZE_MAX,
     QWidget,
 )
 
@@ -100,6 +111,48 @@ def section_title(text: str) -> QLabel:
     return label
 
 
+class CollapsibleSection(QWidget):
+    """A titled panel whose body folds away under its header, for use in a vertical splitter."""
+
+    expandedChanged = pyqtSignal(bool)
+
+    def __init__(self, title: str, body: QWidget, expanded: bool = True) -> None:
+        super().__init__()
+        self.body = body
+        self.header = QToolButton()
+        self.header.setObjectName("sectionToggle")
+        self.header.setText(title.upper())
+        self.header.setCheckable(True)
+        self.header.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.header.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.header.setFocusPolicy(Qt.NoFocus)
+        self.header.toggled.connect(self.set_expanded)
+        # Height to give back to the section when it is unfolded.
+        self.expanded_height = 0
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        layout.addWidget(self.header)
+        layout.addWidget(body, 1)
+        self.header.setChecked(expanded)
+        self.set_expanded(expanded)
+
+    def is_expanded(self) -> bool:
+        return self.header.isChecked()
+
+    def set_expanded(self, expanded: bool) -> None:
+        if expanded != self.header.isChecked():
+            self.header.setChecked(expanded)  # Re-enters through the toggled signal.
+            return
+        if not expanded and self.body.isVisible():
+            self.expanded_height = self.height()
+        self.header.setArrowType(Qt.DownArrow if expanded else Qt.RightArrow)
+        self.body.setVisible(expanded)
+        self.setMaximumHeight(QWIDGETSIZE_MAX if expanded else self.header.sizeHint().height())
+        self.expandedChanged.emit(expanded)
+
+
 def load_zoom_scale(config_file: Path) -> float:
     if not config_file.is_file():
         return DEFAULT_ZOOM_SCALE
@@ -146,6 +199,41 @@ class ZoomGraphicsView(QGraphicsView):
             super().keyPressEvent(event)
 
 
+class BookmarkDialog(QDialog):
+    """Ask for an optional bookmark name and description, pre-filled when editing."""
+
+    def __init__(
+        self,
+        default_name: str,
+        parent: QWidget | None = None,
+        bookmark: Bookmark | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Edit bookmark" if bookmark else "Add bookmark")
+        self.resize(420, 220)
+        self.default_name = default_name
+        self.name_edit = QLineEdit(bookmark.name if bookmark else "")
+        self.name_edit.setPlaceholderText(default_name)
+        self.description_edit = QPlainTextEdit(bookmark.description if bookmark else "")
+        self.description_edit.setPlaceholderText("Optional description")
+
+        form = QFormLayout()
+        form.addRow("Name", self.name_edit)
+        form.addRow("Description", self.description_edit)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addWidget(buttons)
+
+    def name(self) -> str:
+        return self.name_edit.text().strip() or self.default_name
+
+    def description(self) -> str:
+        return self.description_edit.toPlainText().strip()
+
+
 class Viewer(QMainWindow):
     def __init__(
         self,
@@ -154,12 +242,14 @@ class Viewer(QMainWindow):
         data_root: Path = DEFAULT_DATA_ROOT,
         ocr_file: Path | None = None,
         user_config_file: Path | None = None,
+        bookmarks_file: Path | None = None,
     ) -> None:
         super().__init__()
         self.catalog_file = catalog_file
         self.data_root = data_root
         self.user_config_file = user_config_file
         self.user_config = load_user_config(user_config_file) if user_config_file is not None else {}
+        self.bookmarks = BookmarkStore(bookmarks_file)
         self.connection = sqlite3.connect(str(catalog_file))
         self.ocr_connection = (
             sqlite3.connect(f"file:{ocr_file}?mode=ro", uri=True) if ocr_file and ocr_file.is_file() else None
@@ -170,7 +260,7 @@ class Viewer(QMainWindow):
         self.supplements: list[tuple] = []
         self.current_supplement: tuple | None = None
         self.spreads: list[dict[str, tuple | None]] = []
-        self.articles: list[tuple[str, str]] = []
+        self.articles: list[tuple[str, str, str]] = []
         self.spread_of_image: dict[str, int] = {}
         self.page_index = 0
         self.zoom_scale = zoom_scale
@@ -230,9 +320,16 @@ class Viewer(QMainWindow):
         bar_layout.addWidget(self.text_button)
         bar_layout.addSpacing(12)
 
+        self.bookmark_button = QPushButton("\u2605 Bookmark")
+        self.bookmark_button.setToolTip("Bookmark the page being viewed")
+        self.bookmark_button.clicked.connect(self.bookmark_current_page)
+        bar_layout.addWidget(self.bookmark_button)
+        bar_layout.addSpacing(12)
+
         # Buttons must not keep the focus, so the arrow keys keep turning pages in the view.
         for button in (self.issues_button, self.previous_button, self.next_button,
-                       self.zoom_button, self.landscape_button, self.text_button):
+                       self.zoom_button, self.landscape_button, self.text_button,
+                       self.bookmark_button):
             button.setFocusPolicy(Qt.NoFocus)
 
         self.article_selector = QComboBox()
@@ -284,9 +381,22 @@ class Viewer(QMainWindow):
         self.view.pageStepRequested.connect(self.step_pages)
         reading_layout.addWidget(self.view, 1)
 
-        right_panel = QSplitter(Qt.Vertical)
-        right_panel.addWidget(self.build_search_panel())
-        right_panel.addWidget(self.build_category_panel())
+        self.right_panel = QSplitter(Qt.Vertical)
+        self.right_panel.setChildrenCollapsible(False)
+        folded = self.user_config.get("folded_panels", [])
+        folded = set(folded) if isinstance(folded, list) else set()
+        self.sections: dict[str, CollapsibleSection] = {}
+        for key, title, body in (
+            ("bookmarks", "Bookmarks", self.build_bookmark_panel()),
+            ("text_search", "Text search", self.build_search_panel()),
+            ("categories", "Categories", self.build_category_panel()),
+        ):
+            section = CollapsibleSection(title, body, key not in folded)
+            section.expandedChanged.connect(
+                lambda expanded, section=section: self.rebalance_right_panel(section, expanded)
+            )
+            self.sections[key] = section
+            self.right_panel.addWidget(section)
 
         supplement_panel = QWidget()
         supplement_layout = QVBoxLayout(supplement_panel)
@@ -296,12 +406,12 @@ class Viewer(QMainWindow):
         self.supplement_list = QListWidget()
         self.supplement_list.itemActivated.connect(self.open_supplement)
         supplement_layout.addWidget(self.supplement_list)
-        right_panel.addWidget(supplement_panel)
-        right_panel.setSizes([380, 330, 140])
+        self.right_panel.addWidget(supplement_panel)
+        self.right_panel.setSizes([190, 280, 280, 120])
 
         reading_splitter = QSplitter(Qt.Horizontal)
         reading_splitter.addWidget(reading_panel)
-        reading_splitter.addWidget(right_panel)
+        reading_splitter.addWidget(self.right_panel)
         reading_splitter.setStretchFactor(0, 1)
         reading_splitter.setSizes([1000, 340])
 
@@ -329,22 +439,197 @@ class Viewer(QMainWindow):
 
     def restore_user_page(self) -> None:
         issue_date = self.user_config.get("issue_date")
-        if not isinstance(issue_date, str):
-            return
+        image_id = self.user_config.get("page_image_id")
+        if isinstance(issue_date, str):
+            self.open_page(issue_date, image_id if isinstance(image_id, str) else None)
+
+    def open_page(self, issue_date: str, image_id: str | None) -> bool:
+        """Show the page ``image_id`` (ordinary or supplementary) of the issue dated ``issue_date``."""
         issue = self.connection.execute(
             "SELECT id FROM issues WHERE display_date=?", (issue_date,)
         ).fetchone()
         if issue is None:
-            return
+            return False
 
         self.select_issue(issue[0])
-        image_id = self.user_config.get("page_image_id")
-        if not isinstance(image_id, str):
-            image_id = None
         self.load_issue(image_id)
         supplement = next((page for page in self.supplements if page[0] == image_id), None)
         if supplement is not None:
             self.display_supplement(supplement)
+        return True
+
+    def current_page(self) -> tuple[str, str, str, int | None] | None:
+        """(issue date, image id, article, printed page) of the page being viewed."""
+        issue = self.connection.execute(
+            "SELECT display_date FROM issues WHERE id=?", (self.issue_selector.currentData(),)
+        ).fetchone()
+        if issue is None:
+            return None
+        if self.current_supplement is not None:
+            image_id, title, *_rest = self.current_supplement
+            return issue[0], image_id, title or "Supplement", self.current_supplement[4]
+        if not self.spreads:
+            return None
+        spread = self.spreads[self.page_index]
+        page = spread["left"] or spread["right"]
+        if page is None:
+            return None
+        article_index = self.current_article_index()
+        article = self.articles[article_index][2] if article_index >= 0 else ""
+        return issue[0], page[0], article, page[4]
+
+    def add_bookmark(self, name: str = "", description: str = "") -> Bookmark | None:
+        """Bookmark the current page; a blank name defaults to the article and page number."""
+        page = self.current_page()
+        if page is None:
+            return None
+        issue_date, image_id, article, printed_page = page
+        name = name.strip() or default_bookmark_name(article, printed_page, image_id)
+        bookmark = self.bookmarks.add(issue_date, image_id, article, printed_page, name, description.strip())
+        self.populate_bookmarks(bookmark.id)
+        self.status.showMessage(f"Bookmark added: {bookmark.name}", 5000)
+        return bookmark
+
+    def bookmark_current_page(self) -> None:
+        page = self.current_page()
+        if page is None:
+            self.status.showMessage("No page to bookmark", 5000)
+            return
+        _issue_date, image_id, article, printed_page = page
+        dialog = BookmarkDialog(default_bookmark_name(article, printed_page, image_id), self)
+        if dialog.exec_() == QDialog.Accepted:
+            self.add_bookmark(dialog.name(), dialog.description())
+
+    def build_bookmark_panel(self) -> QWidget:
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        self.bookmark_label = QLabel()
+        self.bookmark_list = QListWidget()
+        self.bookmark_list.setWordWrap(True)
+        self.bookmark_list.itemActivated.connect(lambda item: self.open_bookmark(item.data(Qt.UserRole)))
+        self.bookmark_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.bookmark_list.customContextMenuRequested.connect(self.show_bookmark_menu)
+        self.bookmark_list.currentItemChanged.connect(self.show_bookmark_description)
+        # Selectable description of the current bookmark, with clickable links.
+        self.bookmark_description = QTextBrowser()
+        self.bookmark_description.setOpenExternalLinks(True)
+        self.bookmark_description.setMaximumHeight(90)
+        self.bookmark_description.setPlaceholderText("Description of the selected bookmark")
+        layout.addWidget(self.bookmark_label)
+        layout.addWidget(self.bookmark_list, 1)
+        layout.addWidget(self.bookmark_description)
+        self.populate_bookmarks()
+        return panel
+
+    def show_bookmark_description(self, item: QListWidgetItem | None, _previous=None) -> None:
+        bookmark: Bookmark | None = item.data(Qt.UserRole) if item is not None else None
+        self.bookmark_description.setHtml(description_html(bookmark.description) if bookmark else "")
+
+    def populate_bookmarks(self, current_id: int | None = None) -> None:
+        self.bookmark_list.clear()
+        bookmarks = self.bookmarks.list()
+        for bookmark in bookmarks:
+            page_text = f"p. {bookmark.printed_page}" if bookmark.printed_page is not None else bookmark.image_id
+            details = " - ".join(part for part in (bookmark.issue_date, page_text, bookmark.article) if part)
+            lines = [bookmark.name, details]
+            if bookmark.description:
+                lines.append(bookmark.description)
+            item = QListWidgetItem("\n".join(lines))
+            item.setData(Qt.UserRole, bookmark)
+            item.setToolTip(f"Created {bookmark.created_at.replace('T', ' ')}")
+            self.bookmark_list.addItem(item)
+            if bookmark.id == current_id:
+                self.bookmark_list.setCurrentItem(item)
+        self.bookmark_label.setText(
+            f"{len(bookmarks)} bookmark{'s' if len(bookmarks) != 1 else ''} - double-click to open"
+            if bookmarks else "No bookmarks yet - use \u2605 Bookmark while reading"
+        )
+
+    def show_bookmark_menu(self, position) -> None:
+        item = self.bookmark_list.itemAt(position)
+        if item is None:
+            return
+        bookmark: Bookmark = item.data(Qt.UserRole)
+        menu = QMenu(self.bookmark_list)
+        menu.addAction("Go to page").triggered.connect(lambda: self.open_bookmark(bookmark))
+        urls = find_urls(bookmark.description)
+        if urls:
+            menu.addSeparator()
+        for url in urls:
+            label = (url if len(url) <= 60 else url[:57] + "...").replace("&", "&&")
+            menu.addAction(f"Open {label}").triggered.connect(
+                lambda _checked=False, url=url: QDesktopServices.openUrl(QUrl(url))
+            )
+            menu.addAction(f"Copy {label}").triggered.connect(
+                lambda _checked=False, url=url: QApplication.clipboard().setText(url)
+            )
+        if bookmark.description:
+            menu.addAction("Copy description").triggered.connect(
+                lambda: QApplication.clipboard().setText(bookmark.description)
+            )
+        menu.addSeparator()
+        menu.addAction("Edit bookmark...").triggered.connect(lambda: self.edit_bookmark_dialog(bookmark))
+        menu.addAction("Delete bookmark").triggered.connect(lambda: self.confirm_delete_bookmark(bookmark))
+        menu.exec_(self.bookmark_list.viewport().mapToGlobal(position))
+
+    def edit_bookmark_dialog(self, bookmark: Bookmark) -> None:
+        default_name = default_bookmark_name(bookmark.article, bookmark.printed_page, bookmark.image_id)
+        dialog = BookmarkDialog(default_name, self, bookmark)
+        if dialog.exec_() == QDialog.Accepted:
+            self.edit_bookmark(bookmark, dialog.name(), dialog.description())
+
+    def edit_bookmark(self, bookmark: Bookmark, name: str, description: str) -> None:
+        name = name.strip() or default_bookmark_name(bookmark.article, bookmark.printed_page, bookmark.image_id)
+        self.bookmarks.update(bookmark.id, name, description.strip())
+        self.populate_bookmarks(bookmark.id)
+
+    def confirm_delete_bookmark(self, bookmark: Bookmark) -> None:
+        answer = QMessageBox.question(self, "Delete bookmark", f"Delete the bookmark \u201c{bookmark.name}\u201d?")
+        if answer == QMessageBox.Yes:
+            self.delete_bookmark(bookmark)
+
+    def delete_bookmark(self, bookmark: Bookmark) -> None:
+        self.bookmarks.delete(bookmark.id)
+        self.populate_bookmarks()
+
+    def rebalance_right_panel(self, section: CollapsibleSection, expanded: bool) -> None:
+        """Hand a folded section's height to the open panels, and take it back when it unfolds."""
+        sizes = self.right_panel.sizes()
+        if not any(sizes):
+            return  # Not laid out yet: the initial sizes apply.
+        index = self.right_panel.indexOf(section)
+        others = [
+            i for i in range(len(sizes))
+            if i != index and not (isinstance(widget := self.right_panel.widget(i), CollapsibleSection)
+                                   and not widget.is_expanded())
+        ]
+        if not others:
+            return
+        if expanded:
+            target = max(section.expanded_height, 150)
+            needed = target - sizes[index]
+            for i in sorted(others, key=lambda i: -sizes[i]):
+                taken = min(needed, max(0, sizes[i] - 80))
+                sizes[i] -= taken
+                sizes[index] += taken
+                needed -= taken
+                if needed <= 0:
+                    break
+        else:
+            freed = sizes[index] - section.maximumHeight()
+            sizes[index] -= freed
+            total = sum(sizes[i] for i in others) or 1
+            for i in others:
+                sizes[i] += freed * sizes[i] // total
+        self.right_panel.setSizes(sizes)
+
+    def open_bookmark(self, bookmark: Bookmark) -> bool:
+        if not self.open_page(bookmark.issue_date, bookmark.image_id):
+            self.status.showMessage(f"Issue {bookmark.issue_date} is not in this catalogue", 5000)
+            return False
+        return True
 
     def populate_decades(self) -> None:
         issues = self.connection.execute(
@@ -467,7 +752,6 @@ class Viewer(QMainWindow):
         self.search_results.setWordWrap(True)
         self.search_results.itemActivated.connect(self.open_search_result)
 
-        layout.addWidget(section_title("Text search"))
         layout.addWidget(self.text_search)
         layout.addWidget(self.search_results_label)
         layout.addWidget(self.search_results, 1)
@@ -556,7 +840,6 @@ class Viewer(QMainWindow):
         self.category_articles = QListWidget()
         self.category_articles.itemActivated.connect(self.open_category_article)
 
-        layout.addWidget(section_title("Categories"))
         layout.addWidget(self.category_browse)
         layout.addWidget(self.category_search)
         layout.addWidget(self.weak_matches)
@@ -696,16 +979,17 @@ class Viewer(QMainWindow):
         for title, kind, image_id, printed_page_number in rows:
             if image_id not in self.spread_of_image:
                 continue
+            name = title or ""
             if not title:
                 page_text = f"page {printed_page_number}" if printed_page_number is not None else image_id
                 title = f"Untitled article ({page_text})"
             elif kind == "article" and printed_page_number is not None:
                 title = f"{title} (p. {printed_page_number})"
-            self.articles.append((title, image_id))
+            self.articles.append((title, image_id, name))
 
         self.article_selector.blockSignals(True)
         self.article_selector.clear()
-        for title, image_id in self.articles:
+        for title, image_id, _name in self.articles:
             self.article_selector.addItem(title, image_id)
         self.article_selector.setEnabled(bool(self.articles))
         self.article_selector.blockSignals(False)
@@ -720,7 +1004,7 @@ class Viewer(QMainWindow):
     def current_article_index(self) -> int:
         """Index of the last article starting at or before the current spread."""
         current = -1
-        for index, (_title, image_id) in enumerate(self.articles):
+        for index, (_title, image_id, _name) in enumerate(self.articles):
             if self.spread_of_image[image_id] <= self.page_index:
                 current = index
         return current
@@ -950,6 +1234,7 @@ class Viewer(QMainWindow):
             "zoom_enabled": self.zoom_enabled,
             "landscape": self.landscape,
             "text_enhancement_enabled": self.text_enhancement_enabled,
+            "folded_panels": [key for key, section in self.sections.items() if not section.is_expanded()],
         }
         if issue_id is not None:
             issue = self.connection.execute(
@@ -966,6 +1251,7 @@ class Viewer(QMainWindow):
                         user_config["page_image_id"] = page[0]
         if self.user_config_file is not None:
             save_user_config(user_config, self.user_config_file)
+        self.bookmarks.close()
         self.connection.close()
         if self.ocr_connection is not None:
             self.ocr_connection.close()
@@ -979,6 +1265,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--data-root", type=Path, help="Override the configured data_root (folder containing CNG_*)")
     parser.add_argument("--zoom-scale", type=float, choices=(1.0, 1.2), help="Override the configured zoom scale")
     parser.add_argument("--ocr-db", type=Path, default=DEFAULT_OCR_DB, help="OCR text database built by ngocr.py")
+    parser.add_argument(
+        "--bookmarks-db", type=Path, default=DEFAULT_BOOKMARKS_FILE, help="Per-user bookmarks database"
+    )
     return parser.parse_args()
 
 
@@ -992,9 +1281,14 @@ def main() -> int:
     zoom_scale = args.zoom_scale if args.zoom_scale is not None else load_zoom_scale(args.config)
     data_root = args.data_root if args.data_root is not None else load_data_root(args.config)
 
+    if sys.platform == "win32":
+        import ctypes
+
+        # Own taskbar entry, so Windows shows the window icon rather than Python's.
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("nationalgeo.viewer")
     app = QApplication(sys.argv)
     apply_dark_theme(app)
-    window = Viewer(args.catalog, zoom_scale, data_root, args.ocr_db, DEFAULT_USER_CONFIG_FILE)
+    window = Viewer(args.catalog, zoom_scale, data_root, args.ocr_db, DEFAULT_USER_CONFIG_FILE, args.bookmarks_db)
     window.show()
     return app.exec_()
 

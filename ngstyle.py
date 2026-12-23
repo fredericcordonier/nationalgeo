@@ -1,7 +1,8 @@
 """Dark theme loosely modelled on the original Complete National Geographic software."""
 from __future__ import annotations
 
-from PyQt5.QtGui import QColor, QFont, QPalette
+from PyQt5.QtCore import QRectF, Qt
+from PyQt5.QtGui import QColor, QFont, QIcon, QPainter, QPalette, QPixmap
 from PyQt5.QtWidgets import QApplication, QStyleFactory
 
 ACCENT = "#ffcc00"
@@ -41,6 +42,22 @@ QLabel#sectionTitle {{
 }}
 #sectionBar QLabel#sectionTitle {{
     background: transparent;
+}}
+QToolButton#sectionToggle {{
+    color: #ffffff;
+    font-weight: bold;
+    text-align: left;
+    padding: 5px 8px;
+    border: none;
+    border-left: 3px solid {ACCENT};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 #4b5056, stop:0.5 #33373c, stop:1 #26292d);
+}}
+QToolButton#sectionToggle:hover {{
+    color: {ACCENT};
+}}
+QToolButton#sectionToggle:!checked {{
+    border-left: 3px solid #6b5a12;
 }}
 
 QPushButton {{
@@ -227,10 +244,30 @@ def dark_palette() -> QPalette:
     return palette
 
 
+def app_icon() -> QIcon:
+    """The yellow portrait frame, drawn at the usual icon sizes."""
+    icon = QIcon()
+    for size in (16, 24, 32, 48, 64, 128, 256):
+        pixmap = QPixmap(size, size)
+        pixmap.fill(Qt.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.Antialiasing)
+        width = size * 0.72
+        border = max(2.0, round(size * 0.13))
+        frame = QRectF((size - width) / 2, 0, width, size)
+        painter.fillRect(frame, QColor(ACCENT))
+        painter.setCompositionMode(QPainter.CompositionMode_Clear)
+        painter.fillRect(frame.adjusted(border, border, -border, -border), Qt.transparent)
+        painter.end()
+        icon.addPixmap(pixmap)
+    return icon
+
+
 def apply_dark_theme(app: QApplication) -> None:
     app.setStyle(QStyleFactory.create("Fusion"))
     app.setPalette(dark_palette())
     app.setStyleSheet(STYLESHEET)
+    app.setWindowIcon(app_icon())
     # Uppercase button captions like the original, without changing their text().
     button_font = QFont(app.font())
     button_font.setCapitalization(QFont.AllUppercase)

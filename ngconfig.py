@@ -7,7 +7,9 @@ from typing import Any
 
 DEFAULT_CONFIG_FILE = Path(__file__).with_name("nationalgeo.json")
 DEFAULT_DATA_ROOT = Path.home() / "Images" / "NationalGeographic"
-DEFAULT_USER_CONFIG_FILE = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "nationalgeo" / "user.json"
+DEFAULT_USER_CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "nationalgeo"
+DEFAULT_USER_CONFIG_FILE = DEFAULT_USER_CONFIG_DIR / "user.json"
+DEFAULT_BOOKMARKS_FILE = DEFAULT_USER_CONFIG_DIR / "bookmarks.sqlite"
 
 
 def load_config(config_file: Path = DEFAULT_CONFIG_FILE) -> dict[str, Any]:

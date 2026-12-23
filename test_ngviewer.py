@@ -7,6 +7,7 @@ from PyQt5.QtCore import QPointF, Qt
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QGraphicsPixmapItem
 
+from ngbookmarks import default_bookmark_name, description_html, find_urls
 from ngcatalog import build_catalog
 from ngconfig import load_data_root
 from ngocr import open_ocr_db, parse_query, store_page
@@ -71,6 +72,95 @@ class NationalGeoViewerTests(unittest.TestCase):
             self.assertTrue(restored.zoom_enabled)
             self.assertTrue(restored.landscape)
             self.assertTrue(restored.text_enhancement_enabled)
+            restored.close()
+
+    def test_bookmarks_persist_and_jump_to_page(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            bookmarks_file = Path(temp_dir) / "bookmarks.sqlite"
+            window = Viewer(self.catalog, 1.2, self.data_root, bookmarks_file=bookmarks_file)
+            window.next_pages()
+            window.next_pages()
+            expected_issue = window.issue_selector.currentText()
+            expected_page = window.current_page()
+            article_index = window.current_article_index()
+            article = window.articles[article_index][2] if article_index >= 0 else ""
+
+            default = window.add_bookmark("  ", "")
+            self.assertEqual(default.name, default_bookmark_name(article, expected_page[3], expected_page[1]))
+            self.assertEqual(default.description, "")
+            window.add_bookmark("Mine", "A note")
+            window.close()
+
+            reopened = Viewer(self.catalog, 1.2, self.data_root, bookmarks_file=bookmarks_file)
+            self.assertEqual(reopened.page_index, 0)
+            bookmarks = reopened.bookmarks.list()
+            self.assertEqual({(b.name, b.description) for b in bookmarks}, {(default.name, ""), ("Mine", "A note")})
+            mine = next(b for b in bookmarks if b.name == "Mine")
+            self.assertEqual((mine.issue_date, mine.image_id, mine.article), (expected_issue, expected_page[1], article))
+
+            self.assertEqual(reopened.bookmark_list.count(), 2)
+            self.assertIn("A note", reopened.bookmark_list.item(0).text())
+            reopened.bookmark_list.itemActivated.emit(reopened.bookmark_list.item(0))
+            self.assertEqual(reopened.current_page(), expected_page)
+            reopened.edit_bookmark(mine, "  ", "New note https://example.com")
+            edited = next(b for b in reopened.bookmarks.list() if b.id == mine.id)
+            self.assertEqual((edited.name, edited.description), (default.name, "New note https://example.com"))
+            self.assertIn('href="https://example.com"', reopened.bookmark_description.toHtml())
+            reopened.delete_bookmark(mine)
+            self.assertEqual([b.name for b in reopened.bookmarks.list()], [default.name])
+            self.assertEqual(reopened.bookmark_list.count(), 1)
+            reopened.close()
+
+    def test_bookmark_description_links_are_clickable(self) -> None:
+        text = "See https://example.com/a?b=1&c=2, (www.nationalgeographic.com) and\nen.wikipedia.org/wiki/X_(y)."
+        self.assertEqual(
+            find_urls(text), ["https://example.com/a?b=1&c=2", "https://www.nationalgeographic.com"]
+        )
+        self.assertEqual(find_urls("https://en.wikipedia.org/wiki/Foo_(bar)."), ["https://en.wikipedia.org/wiki/Foo_(bar)"])
+        rendered = description_html("<b>x</b>\nhttps://example.com/a?b=1&c=2")
+        self.assertEqual(
+            rendered,
+            '&lt;b&gt;x&lt;/b&gt;<br><a href="https://example.com/a?b=1&amp;c=2">https://example.com/a?b=1&amp;c=2</a>',
+        )
+
+        window = Viewer(self.catalog, 1.2, self.data_root)
+        window.add_bookmark("Links", "Read https://example.com/page")
+        self.assertIn('href="https://example.com/page"', window.bookmark_description.toHtml())
+        self.assertTrue(window.bookmark_description.openExternalLinks())
+        window.close()
+
+    def test_right_panel_sections_fold_and_persist(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            user_config = Path(temp_dir) / "user.json"
+            window = Viewer(self.catalog, 1.2, self.data_root, user_config_file=user_config)
+            window.resize(1360, 900)
+            window.show()
+            self.app.processEvents()
+            self.assertEqual(list(window.sections), ["bookmarks", "text_search", "categories"])
+            categories = window.sections["categories"]
+            open_height = window.right_panel.sizes()[2]
+
+            sizes_before = window.right_panel.sizes()
+            categories.header.click()
+            self.app.processEvents()
+            self.assertFalse(categories.body.isVisible())
+            self.assertLess(window.right_panel.sizes()[2], 40)
+            self.assertGreater(window.right_panel.sizes()[1], sizes_before[1])
+            # The supplementary images stay visible and are not foldable.
+            self.assertTrue(window.supplement_list.isVisible())
+
+            categories.header.click()
+            self.app.processEvents()
+            self.assertTrue(categories.body.isVisible())
+            self.assertGreaterEqual(window.right_panel.sizes()[2], min(open_height, 150))
+
+            window.sections["text_search"].header.click()
+            window.close()
+
+            restored = Viewer(self.catalog, 1.2, self.data_root, user_config_file=user_config)
+            self.assertFalse(restored.sections["text_search"].is_expanded())
+            self.assertTrue(restored.sections["bookmarks"].is_expanded())
+            self.assertTrue(restored.sections["categories"].is_expanded())
             restored.close()
 
     def test_decade_selector_deduplicates_full_catalogue_years(self) -> None:

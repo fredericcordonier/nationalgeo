@@ -91,8 +91,11 @@ Edit `nationalgeo.json` and set `data_root` to the directory that contains the
 `zoom_scale` can be `1.0` or `1.2`. It is used by the viewer unless overridden on the
 command line.
 
-The viewer stores the last issue, page, and display toggles in a separate per-user
+The viewer stores the last issue, page, display toggles, and folded panels in a separate per-user
 file at `$XDG_CONFIG_HOME/nationalgeo/user.json` (normally `~/.config/nationalgeo/user.json`).
+Bookmarks are stored per user in the SQLite database
+`$XDG_CONFIG_HOME/nationalgeo/bookmarks.sqlite`, separate from the shared catalogue
+(override with `--bookmarks-db`).
 
 The default data root is `~/Images/NationalGeographic`. Individual commands can
 override it with `--data-root` or `--source-root`, as described below.
@@ -186,6 +189,18 @@ Inside the viewer:
 - Search categories in the Categories panel, including **Include weak matches** for
   lower-confidence title matches.
 - Search OCR text in the Text search panel and double-click a result to open its page.
+- Use **★ Bookmark** to bookmark the page being viewed. The name and description are
+  optional; a blank name defaults to the current article and page number.
+- The right panel has foldable **Bookmarks**, **Text search**, and **Categories** sections
+  (click a header to fold or unfold it; folded sections are remembered).
+  **Supplementary images** always stays visible below them.
+- The **Bookmarks** section lists your bookmarks with their issue, page, article, and
+  description. Double-click one to open its page; right-click to edit its name and
+  description, or to delete it.
+  The selected bookmark's description is shown below the list: links in it
+  (`https://...` or `www....`) can be clicked to open them in your browser, and the
+  text can be selected and copied. The right-click menu also offers **Open** and
+  **Copy** for each link.
 
 ### 4. Build the OCR index
 
