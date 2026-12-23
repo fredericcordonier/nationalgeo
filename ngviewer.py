@@ -168,6 +168,7 @@ def load_zoom_scale(config_file: Path) -> float:
 
 class ZoomGraphicsView(QGraphicsView):
     pageStepRequested = pyqtSignal(int)
+    supplementReturnRequested = pyqtSignal()
 
     def __init__(self, scene: QGraphicsScene) -> None:
         super().__init__(scene)
@@ -195,8 +196,14 @@ class ZoomGraphicsView(QGraphicsView):
         steps = {Qt.Key_Left: -1, Qt.Key_Right: 1}
         if event.key() in steps:
             self.pageStepRequested.emit(steps[event.key()])
+        elif event.key() == Qt.Key_Escape:
+            self.supplementReturnRequested.emit()
         else:
             super().keyPressEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        self.supplementReturnRequested.emit()
+        super().mouseDoubleClickEvent(event)
 
 
 class BookmarkDialog(QDialog):
@@ -379,6 +386,7 @@ class Viewer(QMainWindow):
         self.view.setAlignment(Qt.AlignCenter)
         self.view.setDragMode(QGraphicsView.ScrollHandDrag)
         self.view.pageStepRequested.connect(self.step_pages)
+        self.view.supplementReturnRequested.connect(self.return_from_supplement)
         reading_layout.addWidget(self.view, 1)
 
         self.right_panel = QSplitter(Qt.Vertical)
@@ -1176,6 +1184,10 @@ class Viewer(QMainWindow):
                 self.display_supplement(supplement)
                 return
 
+    def return_from_supplement(self) -> None:
+        if self.current_supplement is not None:
+            self.display_pair()
+
     def display_supplement(self, supplement: tuple) -> None:
         image_id, title, position, _side, _printed_page_number, _role, image_path, inferred = supplement
         pixmap = self.load_pixmap(image_path)
@@ -1190,7 +1202,8 @@ class Viewer(QMainWindow):
         self.apply_zoom_or_fit()
         inferred_text = " (inferred)" if inferred else ""
         self.status.showMessage(
-            f"Supplement {image_id}{inferred_text} ({position}) - {title or 'provisional supplement'}"
+            f"Supplement {image_id}{inferred_text} ({position}) - {title or 'provisional supplement'} | "
+            "Double-click or press Esc to return to page"
         )
 
     def toggle_landscape(self) -> None:

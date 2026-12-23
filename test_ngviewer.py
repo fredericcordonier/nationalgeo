@@ -412,6 +412,31 @@ class NationalGeoViewerTests(unittest.TestCase):
         self.assertIn("Supplement", window.status.currentMessage())
         window.close()
 
+    def test_supplement_double_click_returns_to_underlying_spread(self) -> None:
+        catalog = Path(__file__).with_name("nationalgeo_all.sqlite")
+        window = Viewer(catalog, 1.2, self.data_root)
+        window.show()
+        issue_id = window.connection.execute(
+            "SELECT id FROM issues WHERE display_date = 'Apr. 1903'"
+        ).fetchone()[0]
+        window.open_article(issue_id, "203D0158")
+        page_before = window.current_page()
+        spread_index = window.page_index
+        window.open_supplement(window.supplement_list.item(0))
+
+        QTest.mouseDClick(window.view.viewport(), Qt.LeftButton)
+
+        self.assertIsNone(window.current_supplement)
+        self.assertEqual(window.page_index, spread_index)
+        self.assertEqual(window.current_page(), page_before)
+        self.assertNotIn("Double-click", window.status.currentMessage())
+
+        window.open_supplement(window.supplement_list.item(0))
+        QTest.keyClick(window.view, Qt.Key_Escape)
+        self.assertIsNone(window.current_supplement)
+        self.assertEqual(window.current_page(), page_before)
+        window.close()
+
     def test_arrow_keys_in_page_view_turn_pages(self) -> None:
         window = Viewer(self.catalog, 1.2, self.data_root)
         QTest.keyClick(window.view, Qt.Key_Right)
