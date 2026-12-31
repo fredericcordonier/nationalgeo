@@ -1,8 +1,10 @@
 import contextlib
 import io
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 from PyQt5.QtCore import QPointF, Qt
@@ -11,7 +13,7 @@ from PyQt5.QtWidgets import QApplication, QGraphicsPixmapItem
 
 from ngbookmarks import default_bookmark_name, description_html, find_urls
 from ngcatalog import build_catalog
-from ngconfig import load_data_root
+from ngconfig import application_dir, load_data_root
 from ngocr import layout_blocks, open_ocr_db, parse_query, reflow_lines, reorder, store_page
 from ngviewer import Viewer, enhance_text_image, load_zoom_scale
 
@@ -29,6 +31,11 @@ class NationalGeoViewerTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls) -> None:
         cls.catalog_directory.cleanup()
+
+    def test_application_dir_uses_executable_when_frozen(self) -> None:
+        executable = Path(tempfile.gettempdir()) / "release" / "nationalgeo-viewer"
+        with patch.object(sys, "frozen", True, create=True), patch.object(sys, "executable", str(executable)):
+            self.assertEqual(application_dir(), executable.parent)
 
     def test_load_zoom_scale_defaults_and_configures(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

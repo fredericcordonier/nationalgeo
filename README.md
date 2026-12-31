@@ -66,6 +66,24 @@ To use a specific Python executable:
 ./setup_venv.sh python3.12
 ```
 
+### Build a distributable Linux application
+
+From Linux, create a PyInstaller one-folder distribution and a compressed archive:
+
+```bash
+./build_linux.sh
+```
+
+The first build creates `.build-venv`; the resulting archive is
+`dist/nationalgeo-viewer-linux-<architecture>.tar.gz`. Extract the archive and run
+`nationalgeo-viewer/nationalgeo-viewer`. The archive does not include the catalogue,
+image collection, or OCR database. After extraction, put `nationalgeo_all.sqlite`
+beside the executable and set `data_root` in the included `nationalgeo.json` to the
+collection directory. An optional `nationalgeo_ocr.sqlite` can also be placed there.
+
+Build on the oldest Linux distribution you intend to support: the archive includes
+Python and Qt libraries, but still depends on the system's glibc and graphics stack.
+
 ### Windows PowerShell
 
 ```powershell

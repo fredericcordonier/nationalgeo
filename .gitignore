@@ -1,5 +1,8 @@
 # Local Python environment and caches
 .venv/
+.build-venv/
+build/
+dist/
 __pycache__/
 *.py[cod]
 
@@ -8,9 +11,11 @@ __pycache__/
 *.sqlite3
 *.db
 *.json
+!nationalgeo.default.json
 db_backup/
 ocr_report/
 
 # Source inventories and generated reports
 *.txt
+!requirements-build.txt
 national_geographic_cdrom_investigation.md

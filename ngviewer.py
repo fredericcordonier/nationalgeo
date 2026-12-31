@@ -18,6 +18,7 @@ from ngconfig import (
     DEFAULT_CONFIG_FILE,
     DEFAULT_DATA_ROOT,
     DEFAULT_USER_CONFIG_FILE,
+    application_dir,
     load_data_root,
     load_user_config,
     resolve_image_path,
@@ -1395,7 +1396,7 @@ class Viewer(QMainWindow):
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Browse the National Geographic nav catalogue")
-    parser.add_argument("--catalog", type=Path, default=Path(__file__).with_name("nationalgeo_all.sqlite"))
+    parser.add_argument("--catalog", type=Path, default=application_dir() / "nationalgeo_all.sqlite")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_FILE)
     parser.add_argument("--data-root", type=Path, help="Override the configured data_root (folder containing CNG_*)")
     parser.add_argument("--zoom-scale", type=float, choices=(1.0, 1.2), help="Override the configured zoom scale")

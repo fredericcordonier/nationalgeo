@@ -2,10 +2,19 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
-DEFAULT_CONFIG_FILE = Path(__file__).with_name("nationalgeo.json")
+
+def application_dir() -> Path:
+    """Return the directory used for files distributed alongside the application."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+DEFAULT_CONFIG_FILE = application_dir() / "nationalgeo.json"
 DEFAULT_DATA_ROOT = Path.home() / "Images" / "NationalGeographic"
 DEFAULT_USER_CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "nationalgeo"
 DEFAULT_USER_CONFIG_FILE = DEFAULT_USER_CONFIG_DIR / "user.json"

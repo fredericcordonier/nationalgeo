@@ -22,8 +22,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-DEFAULT_CATALOG = Path(__file__).with_name("nationalgeo_all.sqlite")
-DEFAULT_OCR_DB = Path(__file__).with_name("nationalgeo_ocr.sqlite")
+from ngconfig import application_dir
+
+DEFAULT_CATALOG = application_dir() / "nationalgeo_all.sqlite"
+DEFAULT_OCR_DB = application_dir() / "nationalgeo_ocr.sqlite"
 ENGINE_NAME = "rapidocr"
 COMMIT_EVERY = 25
 
