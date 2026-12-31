@@ -201,6 +201,12 @@ Inside the viewer:
   (`https://...` or `www....`) can be clicked to open them in your browser, and the
   text can be selected and copied. The right-click menu also offers **Open** and
   **Copy** for each link.
+- Use **¶ Page text** to replace the right panel with the OCR text of the page, reflowed
+  into paragraphs and set black on white in a serif font. The page layout is recovered from
+  the line positions: bands and columns are read in order, headings and captions are kept
+  apart, and a sentence running from one column to the next is rejoined even when a caption
+  sits between them. The ◀/▶ buttons switch between
+  the left and right page of the spread; words from the current text search are highlighted.
 
 ### 4. Build the OCR index
 
@@ -238,7 +244,21 @@ Search the index from the command line:
 ```bash
 python ngocr.py search "glacier national park" --limit 20
 python ngocr.py stats
+python ngocr.py stats --from-year 1930 --to-year 1939
 ```
+
+`stats` reports the pages already OCRed and how many eligible catalogue pages remain
+(optionally limited to a range of years).
+
+Lines are stored in reading order (bands, then columns, from the line positions). To
+bring pages OCRed with an older version up to date, rewrite their line order and rebuild
+the text index; back up `nationalgeo_ocr.sqlite` first, as the file is updated in place:
+
+```bash
+python ngocr.py reorder
+```
+
+It can be interrupted and run again.
 
 See `python ngocr.py --help` for the complete command syntax.
 

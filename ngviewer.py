@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import re
 import sqlite3
@@ -23,7 +24,7 @@ from ngconfig import (
     save_user_config,
 )
 from ngcoverflow import CoverFlow, load_cover_issues
-from ngocr import DEFAULT_OCR_DB, matching_lines, parse_query, search as search_ocr
+from ngocr import DEFAULT_OCR_DB, WORD, matching_lines, page_paragraphs, parse_query, search as search_ocr
 from ngstyle import apply_dark_theme
 from PyQt5.QtGui import QBrush, QColor, QDesktopServices, QImage, QPainter, QPen, QPixmap, QTransform
 from PyQt5.QtWidgets import (
@@ -50,6 +51,7 @@ from PyQt5.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QSplitter,
+    QStackedWidget,
     QStatusBar,
     QTextBrowser,
     QToolButton,
@@ -103,6 +105,23 @@ def enhance_text_image(image: Image.Image) -> Image.Image:
         lut += [round(255 * min(1.0, value / white) ** TEXT_GAMMA) for value in range(256)]
     text = image.point(lut).filter(ImageFilter.UnsharpMask(radius=1.0, percent=50, threshold=4))
     return Image.composite(text, image, mask)
+
+
+def page_text_html(paragraphs: list[str], terms: list[tuple[str, bool]]) -> str:
+    """Paragraphs as HTML, with the words matching the search terms highlighted."""
+    def highlight(paragraph: str) -> str:
+        parts: list[str] = []
+        end = 0
+        for match in WORD.finditer(paragraph):
+            word = match.group(0).lower()
+            if any(word == term or (prefix and word.startswith(term)) for term, prefix in terms):
+                parts.append(html.escape(paragraph[end:match.start()]))
+                parts.append(f'<span style="background-color: #ffe066;">{html.escape(match.group(0))}</span>')
+                end = match.end()
+        parts.append(html.escape(paragraph[end:]))
+        return "".join(parts)
+
+    return "".join(f"<p>{highlight(paragraph)}</p>" for paragraph in paragraphs)
 
 
 def section_title(text: str) -> QLabel:
@@ -270,6 +289,8 @@ class Viewer(QMainWindow):
         self.articles: list[tuple[str, str, str]] = []
         self.spread_of_image: dict[str, int] = {}
         self.page_index = 0
+        # Side of the spread whose text the page text panel shows.
+        self.text_side = "left"
         self.zoom_scale = zoom_scale
         self.zoom_enabled = bool(self.user_config.get("zoom_enabled", False))
         self.text_enhancement_enabled = bool(self.user_config.get("text_enhancement_enabled", False))
@@ -331,12 +352,17 @@ class Viewer(QMainWindow):
         self.bookmark_button.setToolTip("Bookmark the page being viewed")
         self.bookmark_button.clicked.connect(self.bookmark_current_page)
         bar_layout.addWidget(self.bookmark_button)
+
+        self.page_text_button = QPushButton("\u00b6 Page text")
+        self.page_text_button.setCheckable(True)
+        self.page_text_button.setToolTip("Show the OCR text of a page in place of the side panels")
+        bar_layout.addWidget(self.page_text_button)
         bar_layout.addSpacing(12)
 
         # Buttons must not keep the focus, so the arrow keys keep turning pages in the view.
         for button in (self.issues_button, self.previous_button, self.next_button,
                        self.zoom_button, self.landscape_button, self.text_button,
-                       self.bookmark_button):
+                       self.bookmark_button, self.page_text_button):
             button.setFocusPolicy(Qt.NoFocus)
 
         self.article_selector = QComboBox()
@@ -417,9 +443,15 @@ class Viewer(QMainWindow):
         self.right_panel.addWidget(supplement_panel)
         self.right_panel.setSizes([190, 280, 280, 120])
 
+        # The page text replaces the side panels while it is shown.
+        self.side_stack = QStackedWidget()
+        self.side_stack.addWidget(self.right_panel)
+        self.side_stack.addWidget(self.build_page_text_panel())
+        self.page_text_button.toggled.connect(self.show_page_text)
+
         reading_splitter = QSplitter(Qt.Horizontal)
         reading_splitter.addWidget(reading_panel)
-        reading_splitter.addWidget(self.right_panel)
+        reading_splitter.addWidget(self.side_stack)
         reading_splitter.setStretchFactor(0, 1)
         reading_splitter.setSizes([1000, 340])
 
@@ -441,6 +473,7 @@ class Viewer(QMainWindow):
         self.landscape_button.setText("Pages: Landscape" if self.landscape else "Pages: Portrait")
         self.text_button.setChecked(self.text_enhancement_enabled)
         self.text_button.setText("Text: Enhanced" if self.text_enhancement_enabled else "Text: Original")
+        self.page_text_button.setChecked(bool(self.user_config.get("page_text", False)))
 
         self.populate_decades()
         self.restore_user_page()
@@ -742,6 +775,91 @@ class Viewer(QMainWindow):
         self.page_index = self.spread_of_image.get(anchor_image_id, 0) if anchor_image_id else 0
         self.cover_flow.set_current_issue(issue_id)
         self.display_pair()
+
+    def build_page_text_panel(self) -> QWidget:
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        bar = QFrame()
+        bar.setObjectName("sectionBar")
+        bar_layout = QHBoxLayout(bar)
+        bar_layout.setContentsMargins(0, 3, 6, 3)
+        bar_layout.setSpacing(4)
+        bar_layout.addWidget(section_title("Page text"))
+        bar_layout.addStretch(1)
+        self.text_left_button = QPushButton("\u25c0")
+        self.text_left_button.setToolTip("Text of the left page")
+        self.text_left_button.clicked.connect(lambda: self.show_text_side("left"))
+        self.text_page_label = QLabel()
+        self.text_page_label.setAlignment(Qt.AlignCenter)
+        self.text_page_label.setMinimumWidth(110)
+        self.text_right_button = QPushButton("\u25b6")
+        self.text_right_button.setToolTip("Text of the right page")
+        self.text_right_button.clicked.connect(lambda: self.show_text_side("right"))
+        for button in (self.text_left_button, self.text_right_button):
+            button.setFocusPolicy(Qt.NoFocus)
+        bar_layout.addWidget(self.text_left_button)
+        bar_layout.addWidget(self.text_page_label)
+        bar_layout.addWidget(self.text_right_button)
+        layout.addWidget(bar)
+
+        self.page_text = QTextBrowser()
+        self.page_text.setObjectName("pageText")
+        self.page_text.setOpenLinks(False)
+        self.page_text.document().setDocumentMargin(16)
+        layout.addWidget(self.page_text, 1)
+        return panel
+
+    def show_page_text(self, visible: bool) -> None:
+        self.side_stack.setCurrentIndex(1 if visible else 0)
+        self.update_page_text()
+
+    def show_text_side(self, side: str) -> None:
+        self.text_side = side
+        self.update_page_text()
+
+    def text_pages(self) -> list[tuple[str, tuple]]:
+        """(side, page) of the pages being viewed whose text can be shown."""
+        if self.current_supplement is not None:
+            return [("supplement", self.current_supplement)]
+        if not self.spreads:
+            return []
+        spread = self.spreads[self.page_index]
+        return [(side, spread[side]) for side in ("left", "right") if spread[side] is not None]
+
+    def update_page_text(self) -> None:
+        if not self.page_text_button.isChecked():
+            return
+        pages = self.text_pages()
+        sides = [side for side, _page in pages]
+        index = sides.index(self.text_side) if self.text_side in sides else 0
+        self.text_left_button.setEnabled(index > 0)
+        self.text_right_button.setEnabled(index < len(pages) - 1)
+        if not pages:
+            self.text_page_label.clear()
+            self.set_page_text_message("No page shown")
+            return
+
+        side, page = pages[index]
+        image_id, printed_page = page[0], page[4]
+        page_text = f"p. {printed_page}" if printed_page is not None else image_id
+        self.text_page_label.setText(f"{side.upper()} \u00b7 {page_text}")
+        self.text_page_label.setToolTip(image_id)
+        if self.ocr_connection is None:
+            self.set_page_text_message("No OCR text yet (run ngocr.py build)")
+            return
+        paragraphs = page_paragraphs(self.ocr_connection, image_id)
+        if paragraphs is None:
+            self.set_page_text_message("This page has not been OCRed yet")
+        elif not paragraphs:
+            self.set_page_text_message("No text found on this page")
+        else:
+            self.page_text.setHtml(page_text_html(paragraphs, self.search_terms))
+
+    def set_page_text_message(self, message: str) -> None:
+        self.page_text.setHtml(f'<p align="center" style="color: #777777;"><i>{html.escape(message)}</i></p>')
 
     def build_search_panel(self) -> QWidget:
         panel = QWidget()
@@ -1113,6 +1231,7 @@ class Viewer(QMainWindow):
         self.scene.clear()
         if not self.spreads:
             self.status.showMessage("No ordinary pages in this issue")
+            self.update_page_text()
             return
 
         page_count = len(self.spreads)
@@ -1176,6 +1295,7 @@ class Viewer(QMainWindow):
 
         self.previous_button.setEnabled(self.page_index > 0)
         self.next_button.setEnabled(self.page_index + 1 < page_count)
+        self.update_page_text()
 
     def open_supplement(self, item: QListWidgetItem) -> None:
         image_id = item.data(Qt.UserRole)
@@ -1205,6 +1325,7 @@ class Viewer(QMainWindow):
             f"Supplement {image_id}{inferred_text} ({position}) - {title or 'provisional supplement'} | "
             "Double-click or press Esc to return to page"
         )
+        self.update_page_text()
 
     def toggle_landscape(self) -> None:
         self.landscape = self.landscape_button.isChecked()
@@ -1247,6 +1368,7 @@ class Viewer(QMainWindow):
             "zoom_enabled": self.zoom_enabled,
             "landscape": self.landscape,
             "text_enhancement_enabled": self.text_enhancement_enabled,
+            "page_text": self.page_text_button.isChecked(),
             "folded_panels": [key for key, section in self.sections.items() if not section.is_expanded()],
         }
         if issue_id is not None:

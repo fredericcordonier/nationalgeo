@@ -21,7 +21,7 @@ from rapidocr import RapidOCR
 from wordfreq import zipf_frequency
 
 from ngconfig import load_data_root, resolve_image_path
-from ngocr import column_order
+from ngocr import reading_order as layout_order
 
 WORD = re.compile(r"[A-Za-z][A-Za-z'’-]*[A-Za-z]|[A-Za-z]")
 
@@ -46,7 +46,11 @@ def sample_pages(connection: sqlite3.Connection, per_decade: int, seed: int) -> 
 
 
 def reading_order(boxes, texts, page_width: int) -> list[str]:
-    return [texts[index] for index in column_order(boxes, page_width)]
+    rects = [(min(p[0] for p in box), min(p[1] for p in box), max(p[0] for p in box), max(p[1] for p in box))
+             for box in boxes]
+    # Gaps are fractions of the page width; scaling both axes by it keeps the boxes' proportions.
+    rects = [tuple(value / page_width for value in rect) for rect in rects]
+    return [texts[index] for index in layout_order(rects)]
 
 
 def dictionary_rate(text: str) -> tuple[int, int]:

@@ -1,3 +1,5 @@
+import contextlib
+import io
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,7 +12,7 @@ from PyQt5.QtWidgets import QApplication, QGraphicsPixmapItem
 from ngbookmarks import default_bookmark_name, description_html, find_urls
 from ngcatalog import build_catalog
 from ngconfig import load_data_root
-from ngocr import open_ocr_db, parse_query, store_page
+from ngocr import layout_blocks, open_ocr_db, parse_query, reflow_lines, reorder, store_page
 from ngviewer import Viewer, enhance_text_image, load_zoom_scale
 
 
@@ -498,6 +500,105 @@ class NationalGeoViewerTests(unittest.TestCase):
         window = Viewer(self.catalog, 1.2, self.data_root, Path("missing_ocr.sqlite"))
         self.assertFalse(window.text_search.isEnabled())
         window.close()
+
+    def test_page_text_panel_shows_left_or_right_page(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ocr_file = Path(temp_dir) / "ocr.sqlite"
+            user_config = Path(temp_dir) / "user.json"
+            ocr = open_ocr_db(ocr_file)
+            store_page(ocr, "188AA02A", 1, 600, 900, [("Contents of the volume", 0.99, 0.1, 0.1, 0.9, 0.12)])
+            ocr.commit()
+            ocr.close()
+
+            window = Viewer(self.catalog, 1.2, self.data_root, ocr_file, user_config)
+            window.next_pages()
+            self.assertIs(window.side_stack.currentWidget(), window.right_panel)
+            window.page_text_button.click()
+            self.assertIsNot(window.side_stack.currentWidget(), window.right_panel)
+            self.assertIn("Contents of the volume", window.page_text.toPlainText())
+            self.assertFalse(window.text_left_button.isEnabled())
+
+            window.text_right_button.click()
+            self.assertIn("not been OCRed", window.page_text.toPlainText())
+            self.assertTrue(window.text_left_button.isEnabled())
+            self.assertFalse(window.text_right_button.isEnabled())
+
+            window.text_left_button.click()
+            window.text_search.setText("volume")
+            window.run_text_search()
+            self.assertIn('background-color:#ffe066;">volume</span>', window.page_text.toHtml())
+            window.close()
+
+            restored = Viewer(self.catalog, 1.2, self.data_root, ocr_file, user_config)
+            self.assertTrue(restored.page_text_button.isChecked())
+            self.assertIsNot(restored.side_stack.currentWidget(), restored.right_panel)
+            restored.close()
+
+
+class OcrLayoutTests(unittest.TestCase):
+    def test_reflow_lines_into_paragraphs(self) -> None:
+        right = [("umn, where it continues", 0.52, 0.10, 0.9, 0.12)]
+        right += [(f"line {n} of the second column", 0.52, 0.10 + 0.02 * n, 0.9, 0.12 + 0.02 * n)
+                  for n in range(1, 25)]
+        right += [("to the end.", 0.52, 0.60, 0.7, 0.62)]
+        lines = [
+            ("A Wide Title", 0.1, 0.05, 0.9, 0.07),
+            ("The first column starts", 0.1, 0.10, 0.48, 0.12),
+            ("here and goes on to the", 0.1, 0.12, 0.48, 0.14),
+            ("foot of the col-", 0.1, 0.14, 0.48, 0.16),
+            # A caption under a picture, beside the second column.
+            ("Photo caption on its own.", 0.1, 0.40, 0.48, 0.42),
+            *right,
+        ]
+        paragraphs = reflow_lines(lines)
+        self.assertEqual(paragraphs[0], "A Wide Title")
+        self.assertTrue(paragraphs[1].startswith("The first column starts here and goes on to the "
+                                                 "foot of the column, where it continues line 1 of"))
+        self.assertTrue(paragraphs[1].endswith("line 24 of the second column to the end."))
+        self.assertEqual(paragraphs[2:], ["Photo caption on its own."])
+
+    def test_layout_splits_columns_bridged_across_a_narrow_gutter(self) -> None:
+        rects = []
+        for row in range(12):
+            y = 0.1 + 0.02 * row
+            rects.append((0.1, y, 0.51 if row == 3 else 0.495, y + 0.02))  # One box bridges the gutter.
+            rects.append((0.5 if row == 7 else 0.505, y, 0.9, y + 0.02))
+        blocks = layout_blocks(rects)
+        self.assertEqual([sorted(block) for block in blocks],
+                         [list(range(0, 24, 2)), list(range(1, 24, 2))])
+
+    def test_skewed_column_stays_one_paragraph(self) -> None:
+        # The scan drifts right down the column; only the indented line starts a paragraph.
+        lines = [(f"word{n} and more words", 0.1 + 0.002 * n + (0.03 if n == 6 else 0), 0.1 + 0.02 * n,
+                  0.48 + 0.002 * n, 0.12 + 0.02 * n) for n in range(12)]
+        self.assertEqual(len(reflow_lines(lines)), 2)
+
+    def test_reorder_puts_stored_lines_in_reading_order(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ocr_file = Path(temp_dir) / "ocr.sqlite"
+            ocr = open_ocr_db(ocr_file)
+            # Stored row by row across both columns, as by an older layout analysis.
+            store_page(ocr, "188J0059", 1, 600, 900, [
+                ("the quick brown", 0.99, 0.1, 0.10, 0.45, 0.12),
+                ("another column", 0.99, 0.55, 0.10, 0.9, 0.12),
+                ("fox jumps over", 0.99, 0.1, 0.12, 0.45, 0.14),
+                ("of the page", 0.99, 0.55, 0.12, 0.9, 0.14),
+            ])
+            ocr.commit()
+            phrase = "SELECT count(*) FROM ocr_fts WHERE ocr_fts MATCH '\"brown fox\"'"
+            self.assertEqual(ocr.execute(phrase).fetchone()[0], 0)
+            ocr.close()
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(reorder(ocr_file), 0)
+
+            ocr = open_ocr_db(ocr_file)
+            self.assertEqual(
+                [text for (text,) in ocr.execute("SELECT text FROM ocr_lines ORDER BY line_no")],
+                ["the quick brown", "fox jumps over", "another column", "of the page"],
+            )
+            self.assertEqual(ocr.execute(phrase).fetchone()[0], 1)
+            ocr.close()
 
 
 if __name__ == "__main__":

@@ -177,6 +177,16 @@ QGraphicsView {{
     border: none;
 }}
 
+QTextBrowser#pageText {{
+    color: #000000;
+    background: #ffffff;
+    border: none;
+    font-family: "Garamond", "EB Garamond", "Adobe Garamond Pro", "Times New Roman", "Times", serif;
+    font-size: 12pt;
+    selection-background-color: #b4d5fe;
+    selection-color: #000000;
+}}
+
 QScrollBar:vertical {{
     background: #121416;
     width: 11px;

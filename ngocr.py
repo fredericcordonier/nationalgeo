@@ -6,6 +6,7 @@ present are skipped, so ``build`` can be stopped and restarted at any time.
     python ngocr.py build --from-year 1930 --to-year 1939 --workers 4
     python ngocr.py search "glacier national park"
     python ngocr.py stats
+    python ngocr.py reorder
 """
 from __future__ import annotations
 
@@ -61,25 +62,142 @@ def open_ocr_db(path: Path) -> sqlite3.Connection:
     return connection
 
 
-def column_order(boxes, page_width: int) -> list[int]:
-    """Indices of the line boxes in reading order: column by column, top to bottom.
+Rect = tuple[float, float, float, float]
+# Narrowest blank strip that separates two columns, as a fraction of the page width.
+COLUMN_GAP = 0.004
+# Narrowest blank band that separates two layout regions, in median line heights.
+BAND_GAP = 0.5
+# Lines wider than this share of their region are headings or captions spanning its columns.
+SPANNING_WIDTH = 0.6
+# Spanning lines are set apart only if they are a few headings among columns.
+SPANNING_SHARE = 0.2
+# Longest trailing paragraph taken for a footnote after a sentence continued in another column.
+FOOTNOTE_LENGTH = 200
+# A gutter bridged by a few boxes: coverage at most this share of the densest stretch on
+# each side, itself covered by at least VALLEY_PEAK lines.
+VALLEY_DEPTH = 0.45
+VALLEY_PEAK = 3
+# Indentation, as a fraction of the page width, that starts a paragraph.
+INDENT = 0.012
 
-    Columns are separated where no narrow line covers the x position; lines wider than
-    60% of the page (titles, wide captions) do not split columns.
+
+def _cuts(spans: list[tuple[float, float]], min_gap: float) -> list[float]:
+    """Middle of every blank stretch wider than ``min_gap`` between the (start, end) spans."""
+    spans = sorted(spans)
+    cuts = []
+    end = spans[0][1]
+    for start, stop in spans[1:]:
+        if start - end > min_gap:
+            cuts.append((end + start) / 2)
+        end = max(end, stop)
+    return cuts
+
+
+def _valleys(spans: list[tuple[float, float]]) -> list[float]:
+    """Positions where few spans overlap compared with the densest stretches on both sides.
+
+    Old two-column pages have gutters so narrow that the line boxes of both columns, or
+    words read in a picture, bridge them; the gutter is still a deep dip in coverage.
     """
-    spans = [(min(p[0] for p in box), max(p[0] for p in box), min(p[1] for p in box)) for box in boxes]
-    covered = [False] * (page_width + 1)
-    for left, right, _top in spans:
-        if right - left < page_width * 0.6:
-            for x in range(int(max(left, 0)), int(min(right, page_width)) + 1):
-                covered[x] = True
-    gaps = [x for x in range(1, page_width) if not covered[x] and covered[x - 1]]
+    events = sorted([(start, 1) for start, _end in spans] + [(end, -1) for _start, end in spans])
+    segments: list[tuple[float, float, int]] = []  # (from, to, number of spans covering)
+    depth = 0
+    for (position, step), (following, _step) in zip(events, events[1:]):
+        depth += step
+        if following > position:
+            segments.append((position, following, depth))
+    left_peaks, right_peaks = [], []
+    peak = 0
+    for _start, _end, depth in segments:
+        left_peaks.append(peak)
+        peak = max(peak, depth)
+    peak = 0
+    for _start, _end, depth in reversed(segments):
+        right_peaks.append(peak)
+        peak = max(peak, depth)
+    right_peaks.reverse()
 
-    def key(index: int) -> tuple[int, float]:
-        left, _right, top = spans[index]
-        return sum(1 for gap in gaps if gap <= left), top
+    cuts: list[float] = []
+    lowest: tuple[int, float] | None = None  # Shallowest point of the current valley.
+    for (start, end, depth), left, right in zip(segments, left_peaks, right_peaks):
+        if min(left, right) >= VALLEY_PEAK and depth <= VALLEY_DEPTH * min(left, right):
+            if lowest is None or depth < lowest[0]:
+                lowest = (depth, (start + end) / 2)
+        elif lowest is not None:
+            cuts.append(lowest[1])
+            lowest = None
+    return cuts
 
-    return sorted(range(len(spans)), key=key)
+
+def _rows(rects: list[Rect], indices: list[int]) -> list[int]:
+    """``indices`` top to bottom, boxes sharing a printed line left to right."""
+    rows: list[list[int]] = []
+    for index in sorted(indices, key=lambda i: rects[i][1]):
+        x0, y0, x1, y1 = rects[index]
+        if rows:
+            first = rects[rows[-1][0]]
+            if min(y1, first[3]) - max(y0, first[1]) > 0.5 * min(y1 - y0, first[3] - first[1]):
+                rows[-1].append(index)
+                continue
+        rows.append([index])
+    return [index for row in rows for index in sorted(row, key=lambda i: rects[i][0])]
+
+
+def layout_blocks(rects: list[Rect]) -> list[list[int]]:
+    """Group line boxes (x0, y0, x1, y1) into text blocks, both in reading order.
+
+    Recursive XY-cut: a region is cut into bands at blank horizontal strips, then a band
+    into columns at blank vertical strips, and so on. A heading or caption spanning the
+    columns with no clear gap around it is set apart so the columns are still found, and
+    a gutter bridged by a few boxes is found as a dip in coverage.
+    """
+    if not rects:
+        return []
+    heights = sorted(y1 - y0 for _x0, y0, _x1, y1 in rects)
+    band_gap = BAND_GAP * heights[len(heights) // 2]
+
+    def cut(indices: list[int], start: int, end: int, cuts: list[float]) -> list[list[int]] | None:
+        parts: list[list[int]] = [[] for _ in range(len(cuts) + 1)]
+        for i in indices:
+            parts[sum(1 for position in cuts if position < (rects[i][start] + rects[i][end]) / 2)].append(i)
+        parts = [part for part in parts if part]
+        return parts if len(parts) > 1 else None
+
+    def split(indices: list[int]) -> list[list[int]]:
+        rows = [(rects[i][1], rects[i][3]) for i in indices]
+        columns = [(rects[i][0], rects[i][2]) for i in indices]
+        parts = cut(indices, 1, 3, _cuts(rows, band_gap)) or cut(indices, 0, 2, _cuts(columns, COLUMN_GAP))
+        if parts:
+            return [block for part in parts for block in split(part)]
+
+        left = min(rects[i][0] for i in indices)
+        width = max(rects[i][2] for i in indices) - left
+        spanning = sorted((i for i in indices if rects[i][2] - rects[i][0] > SPANNING_WIDTH * width),
+                          key=lambda i: rects[i][1])
+        narrow = [i for i in indices if i not in spanning]
+        narrow_columns = [(rects[i][0], rects[i][2]) for i in narrow]
+        if (not spanning or len(spanning) > SPANNING_SHARE * len(indices)
+                or not (_cuts(narrow_columns, COLUMN_GAP) or _valleys(narrow_columns))):
+            parts = cut(indices, 0, 2, _valleys(columns))
+            if parts:
+                return [block for part in parts for block in split(part)]
+            return [_rows(rects, indices)]
+        blocks: list[list[int]] = []
+        for line in spanning + [None]:
+            limit = rects[line][1] if line is not None else float("inf")
+            above = [i for i in narrow if (rects[i][1] + rects[i][3]) / 2 < limit]
+            narrow = [i for i in narrow if i not in above]
+            if above:
+                blocks.extend(split(above))
+            if line is not None:
+                blocks.append([line])
+        return blocks
+
+    return split(list(range(len(rects))))
+
+
+def reading_order(rects: list[Rect]) -> list[int]:
+    return [index for block in layout_blocks(rects) for index in block]
 
 
 # --- OCR worker (one engine per process) -------------------------------------------------
@@ -120,14 +238,13 @@ def ocr_image(job: tuple[str, int, str]) -> tuple:
     if not texts:
         return image_id, issue_id, width, height, []
     lines = []
-    for index in column_order(result.boxes, width):
-        box = result.boxes[index]
+    for index, box in enumerate(result.boxes):
         xs = [float(p[0]) for p in box]
         ys = [float(p[1]) for p in box]
         lines.append((texts[index], float(result.scores[index]),
                       max(0.0, min(xs) / width), max(0.0, min(ys) / height),
                       min(1.0, max(xs) / width), min(1.0, max(ys) / height)))
-    return image_id, issue_id, width, height, lines
+    return image_id, issue_id, width, height, [lines[i] for i in reading_order([line[2:] for line in lines])]
 
 
 def store_page(connection: sqlite3.Connection, image_id: str, issue_id: int,
@@ -196,9 +313,10 @@ def build(catalog_file: Path, ocr_file: Path, data_root: Path, from_year: int | 
                 if done % COMMIT_EVERY == 0 or done == total:
                     ocr.commit()
                     rate = done / (time.time() - start)
-                    remaining = (total - done) / rate if rate else 0
+                    remaining = round((total - done) / rate) if rate else 0
+                    hours, rest = divmod(remaining, 3600)
                     print(f"  [{datetime.now():%Y-%m-%d %H:%M:%S}] {done}/{total} pages, {rate:.2f} pages/s, "
-                          f"about {remaining / 3600:.1f} h left", flush=True)
+                          f"about {hours}:{rest // 60:02d}:{rest % 60:02d} left", flush=True)
         except KeyboardInterrupt:
             ocr.commit()
             print("Interrupted; progress saved, run again to resume.", flush=True)
@@ -293,13 +411,166 @@ def matching_lines(ocr: sqlite3.Connection, image_id: str,
     return boxes
 
 
-def stats(ocr_file: Path) -> None:
+def _block_paragraphs(lines: list[tuple[str, float, float, float, float]]) -> list[str]:
+    """Paragraphs of one text block, its lines in reading order.
+
+    A paragraph starts after a vertical gap, on a line indented from its neighbours, after
+    a centred heading, or after a line ending short of its neighbours when the next one
+    starts with a capital. Neighbouring lines are the reference because skewed scans drift
+    across a column.
+    """
+    width = max(line[3] for line in lines) - min(line[1] for line in lines)
+    paragraphs: list[str] = []
+    for index, (text, x0, y0, x1, y1) in enumerate(lines):
+        if index == 0:
+            paragraphs.append(text)
+            continue
+        _text, px0, py0, px1, py1 = lines[index - 1]
+        height = max(py1 - py0, 1e-6)
+        full_width = max(line[3] for line in lines[max(0, index - 3):index + 2])
+        margin = min(px0, lines[index + 1][1]) if index + 1 < len(lines) else px0
+        centred_above = px0 > x0 + INDENT and px1 < full_width - INDENT
+        if x0 >= px1 - 0.005 and abs(y0 - py0) < 0.5 * height:
+            paragraphs[-1] += " " + text  # Another box on the same printed line.
+        elif (y0 - py1 > 0.5 * height or x0 - margin > INDENT or centred_above
+              or (px1 < full_width - 0.1 * width and text[0].isupper())):
+            paragraphs.append(text)
+        else:
+            paragraphs[-1] = _join(paragraphs[-1], text)
+    return paragraphs
+
+
+def _join(text: str, following: str) -> str:
+    """Append ``following`` to ``text``, rejoining a word hyphenated at the line end."""
+    if text.endswith("-") and text[-2:-1].isalpha() and following[0].islower():
+        return text[:-1] + following
+    return text + " " + following
+
+
+def _unfinished(paragraph: str) -> bool:
+    """Whether ``paragraph`` stops mid-sentence (labels in capitals or figures do not count)."""
+    return paragraph[-1].islower() or paragraph[-1] in ",;-"
+
+
+def _open_paragraph(block: list[str]) -> int | None:
+    """Index of the paragraph a block leaves unfinished, possibly before a short footnote."""
+    if _unfinished(block[-1]):
+        return len(block) - 1
+    if len(block) > 1 and _unfinished(block[-2]) and len(block[-1]) < FOOTNOTE_LENGTH:
+        return len(block) - 2
+    return None
+
+
+def reflow_lines(lines: list[tuple[str, float, float, float, float]]) -> list[str]:
+    """Rebuild the paragraphs of a page from its OCR lines (text, x0, y0, x1, y1).
+
+    Lines are grouped into blocks (columns, captions, headings) in reading order. A block
+    starting with a lowercase letter continues the nearest earlier block left mid-sentence,
+    even across captions, headings or a footnote; words hyphenated at a line end are rejoined.
+    """
+    lines = [(" ".join(text.split()), *rect) for text, *rect in lines]
+    lines = [line for line in lines if line[0]]
+    blocks = [_block_paragraphs([lines[i] for i in block]) for block in layout_blocks([line[1:] for line in lines])]
+
+    continuation: dict[int, int] = {}
+    for index, block in enumerate(blocks):
+        if block[0][0].islower():
+            earlier = (b for b in range(index - 1, -1, -1)
+                       if b not in continuation and _open_paragraph(blocks[b]) is not None)
+            previous = next(earlier, None)
+            if previous is not None:
+                continuation[previous] = index
+
+    paragraphs: list[str] = []
+    continued = set(continuation.values())
+    for index, block in enumerate(blocks):
+        if index in continued:
+            continue
+        chain = list(block)
+        offset = 0  # Position in ``chain`` of the current block's first paragraph.
+        while index in continuation:
+            open_at = offset + _open_paragraph(blocks[index])
+            index = continuation[index]
+            chain[open_at] = _join(chain[open_at], blocks[index][0])
+            chain[open_at + 1:open_at + 1] = blocks[index][1:]
+            offset = open_at
+        paragraphs.extend(chain)
+    return paragraphs
+
+
+def page_paragraphs(ocr: sqlite3.Connection, image_id: str) -> list[str] | None:
+    """Reflowed text of ``image_id``, or ``None`` if the page has not been OCRed."""
+    if ocr.execute("SELECT 1 FROM ocr_pages WHERE image_id = ?", (image_id,)).fetchone() is None:
+        return None
+    return reflow_lines(ocr.execute(
+        "SELECT text, x0, y0, x1, y1 FROM ocr_lines WHERE image_id = ? ORDER BY line_no", (image_id,)
+    ).fetchall())
+
+
+def reorder(ocr_file: Path) -> int:
+    """Renumber the stored lines of every page in reading order and rebuild the text index.
+
+    Pages OCRed before the layout analysis kept a plain column order. Pages already in
+    reading order are left alone, so the command can be stopped and run again.
+    """
+    ocr = open_ocr_db(ocr_file)
+    image_ids = [image_id for (image_id,) in ocr.execute("SELECT image_id FROM ocr_pages ORDER BY rowid")]
+    total = len(image_ids)
+    changed = 0
+    print(f"Checking the line order of {total} pages in {ocr_file}", flush=True)
+    try:
+        for done, image_id in enumerate(image_ids, start=1):
+            lines = ocr.execute(
+                "SELECT text, score, x0, y0, x1, y1 FROM ocr_lines WHERE image_id = ? ORDER BY line_no",
+                (image_id,),
+            ).fetchall()
+            order = reading_order([line[2:] for line in lines])
+            if order != list(range(len(lines))):
+                lines = [lines[i] for i in order]
+                ocr.execute("DELETE FROM ocr_lines WHERE image_id = ?", (image_id,))
+                ocr.executemany(
+                    "INSERT INTO ocr_lines (image_id, line_no, text, score, x0, y0, x1, y1)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    [(image_id, number, *line) for number, line in enumerate(lines)],
+                )
+                ocr.execute("UPDATE ocr_pages SET text = ? WHERE image_id = ?",
+                            ("\n".join(line[0] for line in lines), image_id))
+                changed += 1
+            if done % 1000 == 0 or done == total:
+                ocr.commit()
+                print(f"  {done}/{total} pages checked, {changed} reordered", flush=True)
+    except KeyboardInterrupt:
+        ocr.commit()
+        print("Interrupted; progress saved, run again to finish and rebuild the index.", flush=True)
+        return 130
+    # The index holds word positions of the old text: rebuild it from ocr_pages, also after
+    # an interrupted run whose reordered pages are not counted again.
+    print("Rebuilding the text index...", flush=True)
+    ocr.execute("INSERT INTO ocr_fts (ocr_fts) VALUES ('rebuild')")
+    ocr.execute("INSERT INTO ocr_fts (ocr_fts) VALUES ('optimize')")
+    ocr.commit()
+    ocr.close()
+    print(f"Done: {changed} of {total} pages reordered", flush=True)
+    return 0
+
+
+def stats(ocr_file: Path, catalog_file: Path, from_year: int | None = None, to_year: int | None = None) -> None:
     ocr = open_ocr_db(ocr_file)
     count, words, confidence = ocr.execute(
         "SELECT count(*), sum(length(text) - length(replace(text, ' ', '')) + 1), avg(mean_confidence)"
         " FROM ocr_pages"
     ).fetchone()
     print(f"{count} pages, about {words or 0} words, mean confidence {confidence or 0:.3f}")
+    if not catalog_file.exists():
+        print(f"Catalogue {catalog_file} not found; remaining pages unknown")
+        return
+    catalog = sqlite3.connect(f"file:{catalog_file}?mode=ro", uri=True)
+    remaining = len(pending_pages(catalog, ocr, from_year, to_year))
+    catalog.close()
+    scope = ""
+    if from_year is not None or to_year is not None:
+        scope = f" for {from_year if from_year is not None else '…'}-{to_year if to_year is not None else '…'}"
+    print(f"{remaining} pages remaining to OCR{scope}")
 
 
 def main() -> int:
@@ -318,9 +589,14 @@ def main() -> int:
     search_parser = commands.add_parser("search", help="Search the OCR text")
     search_parser.add_argument("query")
     search_parser.add_argument("--limit", type=int, default=20)
-    commands.add_parser("stats", help="Summary of the OCR database")
+    stats_parser = commands.add_parser("stats", help="Summary of the OCR database and pages remaining")
+    stats_parser.add_argument("--from-year", type=int)
+    stats_parser.add_argument("--to-year", type=int)
+    commands.add_parser("reorder", help="Put the lines of pages already OCRed in reading order")
     args = parser.parse_args()
 
+    if args.command == "reorder":
+        return reorder(args.ocr_db)
     if args.command == "build":
         data_root = args.data_root or load_data_root()
         return build(args.catalog, args.ocr_db, data_root, args.from_year, args.to_year, args.workers, args.limit)
@@ -331,7 +607,7 @@ def main() -> int:
         for hit in search(ocr, catalog, args.query, args.limit):
             print(f"{hit.display_date:<18} {hit.image_id:<10} {hit.article or ''}\n    {hit.snippet}")
         return 0
-    stats(args.ocr_db)
+    stats(args.ocr_db, args.catalog, args.from_year, args.to_year)
     return 0
 
 
